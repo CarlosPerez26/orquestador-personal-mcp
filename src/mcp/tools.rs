@@ -109,7 +109,7 @@ pub fn call_tool(
     name: &str,
     args: &Value,
     allowed_roots: &[PathBuf],
-    store: &EventStore,
+    store: &mut EventStore,
     branch: &str,
 ) -> Result<Value, ToolCallError> {
     match name {
@@ -177,7 +177,7 @@ fn call_fs_scaffold(args: &Value, allowed_roots: &[PathBuf]) -> Result<Value, To
 fn call_fs_comment_review(
     args: &Value,
     allowed_roots: &[PathBuf],
-    store: &EventStore,
+    store: &mut EventStore,
     branch: &str,
 ) -> Result<Value, ToolCallError> {
     let obj = args

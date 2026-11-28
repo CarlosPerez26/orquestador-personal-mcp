@@ -136,6 +136,52 @@ impl EventStore {
         })
     }
 
+    /// Appends a batch of immutable events atomically inside a single SQLite transaction.
+    pub fn append_events_batch(
+        &mut self,
+        workspace_id: &str,
+        branch: &str,
+        items: &[(EventKind, Value)],
+    ) -> Result<Vec<EventRecord>, OrchestratorError> {
+        let tx = self.conn.transaction()?;
+        let mut records = Vec::with_capacity(items.len());
+        let created_at = Utc::now().to_rfc3339();
+
+        for (event_kind, payload) in items {
+            let payload_json = serde_json::to_string(payload)?;
+            tx.execute(
+                "INSERT INTO events (workspace_id, branch, event_kind, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    workspace_id,
+                    branch,
+                    event_kind.as_str(),
+                    payload_json,
+                    created_at
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            records.push(EventRecord {
+                id,
+                workspace_id: workspace_id.to_string(),
+                branch: branch.to_string(),
+                event_kind: *event_kind,
+                payload: payload.clone(),
+                created_at: created_at.clone(),
+            });
+        }
+
+        tx.commit()?;
+        Ok(records)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_read_only_for_test(&self) {
+        self.conn
+            .pragma_update(None, "query_only", "ON")
+            .expect("enable query_only for test");
+    }
+
     /// Lists all events for a workspace and branch in chronological append order.
     pub fn list_events(
         &self,

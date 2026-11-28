@@ -152,7 +152,7 @@ impl McpServer {
         Some(response)
     }
 
-    fn handle_tools_call(&self, id: Value, params: &Value) -> Value {
+    fn handle_tools_call(&mut self, id: Value, params: &Value) -> Value {
         let Some(obj) = params.as_object() else {
             return json_rpc_error(id, -32602, "invalid params: expected object");
         };
@@ -163,7 +163,13 @@ impl McpServer {
 
         let args = obj.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
-        match call_tool(name, &args, &self.allowed_roots, &self.store, &self.branch) {
+        match call_tool(
+            name,
+            &args,
+            &self.allowed_roots,
+            &mut self.store,
+            &self.branch,
+        ) {
             Ok(result) => json_rpc_result(
                 id,
                 json!({

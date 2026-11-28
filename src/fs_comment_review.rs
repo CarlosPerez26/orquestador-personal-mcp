@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, OpenOptions, Permissions};
 use std::io::Write;
 use std::path::Path;
 
@@ -56,7 +56,7 @@ enum CommentStyle {
 }
 
 impl CommentStyle {
-    fn format_review(&self, indent: &str, item: &ReviewCommentInput) -> String {
+    fn format_review(&self, indent: &str, item: &ReviewCommentInput, eol: &str) -> String {
         let tag = format!(
             "REVIEW [{}:{}]: {}",
             item.evidence_type.as_str(),
@@ -64,18 +64,18 @@ impl CommentStyle {
             item.reason.trim()
         );
         match self {
-            Self::LinePrefix(prefix) => format!("{indent}{prefix} {tag}"),
-            Self::HtmlComment => format!("{indent}<!-- {tag} -->"),
+            Self::LinePrefix(prefix) => format!("{indent}{prefix} {tag}{eol}"),
+            Self::HtmlComment => format!("{indent}<!-- {tag} -->{eol}"),
         }
     }
 }
 
-/// Inserts evidence-linked `REVIEW:` comments above target lines without altering existing code.
-/// Validates all comments, evidence references, and non-duplication before writing atomically,
-/// then appends `REVIEW_ADDED` events to `EventStore`.
+/// Inserts evidence-linked `REVIEW:` comments above target lines without altering existing code
+/// or line endings (CRLF, LF, or mixed). Preserves original file permissions and persists
+/// `REVIEW_ADDED` events in a single SQLite transaction, restoring the file if DB persistence fails.
 pub fn insert_review_comments(
     ctx: &WorkspaceContext,
-    store: &EventStore,
+    store: &mut EventStore,
     branch: &str,
     rel_path: &str,
     comments: &[ReviewCommentInput],
@@ -93,14 +93,15 @@ pub fn insert_review_comments(
             "target path is not a regular file: {rel_path}"
         )));
     }
+    let orig_perms = meta.permissions();
 
     let style = comment_style_for_path(&abs_path)?;
-    let raw = fs::read_to_string(&abs_path).map_err(|e| {
+    let raw_bytes = fs::read(&abs_path)?;
+    let raw = std::str::from_utf8(&raw_bytes).map_err(|e| {
         OrchestratorError::InvalidInput(format!("target file must be valid UTF-8: {e}"))
     })?;
 
-    let ends_with_newline = raw.ends_with('\n');
-    let mut lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
+    let mut lines: Vec<String> = raw.split_inclusive('\n').map(ToString::to_string).collect();
     if lines.is_empty() {
         return Err(OrchestratorError::ReviewRejected(
             "cannot annotate an empty file".to_string(),
@@ -149,43 +150,68 @@ pub fn insert_review_comments(
 
     let mut planned_inserts = Vec::with_capacity(sorted.len());
     for item in sorted {
-        let indent: String = lines[item.line - 1]
+        let target_line = &lines[item.line - 1];
+        let indent: String = target_line
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
             .collect();
-        let formatted = style.format_review(&indent, &item);
-        lines.insert(item.line - 1, formatted.clone());
-        planned_inserts.push((item, formatted));
+        let eol = if target_line.ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let formatted_with_eol = style.format_review(&indent, &item, eol);
+        let formatted_trimmed = formatted_with_eol
+            .trim_end_matches(&['\r', '\n'][..])
+            .to_string();
+        lines.insert(item.line - 1, formatted_with_eol);
+        planned_inserts.push((item, formatted_trimmed));
     }
 
-    let mut new_content = lines.join("\n");
-    if ends_with_newline {
-        new_content.push('\n');
-    }
+    let new_content = lines.concat();
+    atomic_write_file(&abs_path, new_content.as_bytes(), &orig_perms)?;
 
-    atomic_write_file(&abs_path, new_content.as_bytes())?;
+    let batch_items: Vec<(EventKind, serde_json::Value)> = planned_inserts
+        .iter()
+        .rev()
+        .map(|(item, _)| {
+            (
+                EventKind::ReviewAdded,
+                json!({
+                    "file": rel_path.replace('\\', "/"),
+                    "line": item.line,
+                    "evidence_type": item.evidence_type.as_str(),
+                    "evidence_ref": item.evidence_ref.trim(),
+                    "reason": item.reason.trim(),
+                    "functional_fingerprint": current_fp,
+                }),
+            )
+        })
+        .collect();
 
-    let mut results = Vec::with_capacity(planned_inserts.len());
-    for (item, formatted) in planned_inserts.into_iter().rev() {
-        let event = store.append_event(
-            ctx.workspace_id(),
-            branch,
-            EventKind::ReviewAdded,
-            &json!({
-                "file": rel_path.replace('\\', "/"),
-                "line": item.line,
-                "evidence_type": item.evidence_type.as_str(),
-                "evidence_ref": item.evidence_ref.trim(),
-                "reason": item.reason.trim(),
-                "functional_fingerprint": current_fp,
-            }),
-        )?;
-        results.push(InsertedReview {
+    let persisted = match store.append_events_batch(ctx.workspace_id(), branch, &batch_items) {
+        Ok(records) => records,
+        Err(db_err) => {
+            let restore_status = match atomic_write_file(&abs_path, &raw_bytes, &orig_perms) {
+                Ok(()) => "file restored to original bytes".to_string(),
+                Err(restore_err) => format!("rollback restore also failed: {restore_err}"),
+            };
+            return Err(OrchestratorError::ReviewRejected(format!(
+                "failed to persist REVIEW_ADDED events ({db_err}); {restore_status}"
+            )));
+        }
+    };
+
+    let results = planned_inserts
+        .into_iter()
+        .rev()
+        .zip(persisted)
+        .map(|((item, formatted), ev)| InsertedReview {
             line: item.line,
             comment_line: formatted,
-            event_id: event.id,
-        });
-    }
+            event_id: ev.id,
+        })
+        .collect();
 
     Ok(results)
 }
@@ -317,7 +343,11 @@ fn validate_evidence_ref(
     }
 }
 
-fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), OrchestratorError> {
+fn atomic_write_file(
+    target: &Path,
+    bytes: &[u8],
+    perms: &Permissions,
+) -> Result<(), OrchestratorError> {
     let parent = target.parent().ok_or_else(|| {
         OrchestratorError::InvalidInput("target file has no parent directory".to_string())
     })?;
@@ -334,7 +364,9 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), OrchestratorErro
             .open(&tmp_path)?;
         tmp.write_all(bytes)?;
         tmp.sync_all()?;
-        fs::rename(&tmp_path, target)?;
+        drop(tmp);
+        fs::set_permissions(&tmp_path, perms.clone())?;
+        replace_existing_file(&tmp_path, target)?;
         Ok(())
     })();
 
@@ -344,6 +376,31 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), OrchestratorErro
     }
 
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_existing_file(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    fs::rename(tmp_path, target)
+}
+
+#[cfg(windows)]
+fn replace_existing_file(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    let backup = target.with_extension(format!("review.bak.{}", std::process::id()));
+    if target.exists() {
+        fs::rename(target, &backup)?;
+    }
+    match fs::rename(tmp_path, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(e) => {
+            if backup.exists() {
+                let _ = fs::rename(&backup, target);
+            }
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -363,7 +420,7 @@ mod tests {
 
         let ctx = WorkspaceContext::new(base.path(), &[base.path().to_path_buf()]).unwrap();
         let fp_before = compute_functional_fingerprint(&ctx, &[]).unwrap();
-        let store = EventStore::open_in_memory().unwrap();
+        let mut store = EventStore::open_in_memory().unwrap();
         let check_ev = store
             .append_event(
                 ctx.workspace_id(),
@@ -379,7 +436,7 @@ mod tests {
 
         let inserted = insert_review_comments(
             &ctx,
-            &store,
+            &mut store,
             "main",
             "auth.rs",
             &[
@@ -419,18 +476,108 @@ mod tests {
     }
 
     #[test]
+    fn preserves_crlf_and_mixed_line_endings() {
+        let base = tempdir().unwrap();
+        let file = base.path().join("mixed.rs");
+        let original = "fn a() {}\r\nfn b() {}\nfn c() {}";
+        fs::write(&file, original.as_bytes()).unwrap();
+
+        let ctx = WorkspaceContext::new(base.path(), &[base.path().to_path_buf()]).unwrap();
+        let mut store = EventStore::open_in_memory().unwrap();
+
+        insert_review_comments(
+            &ctx,
+            &mut store,
+            "main",
+            "mixed.rs",
+            &[ReviewCommentInput {
+                line: 1,
+                evidence_type: EvidenceType::Contract,
+                evidence_ref: "README#1".into(),
+                reason: "Falta documentar el comportamiento de esta funcion".into(),
+            }],
+        )
+        .unwrap();
+
+        let updated = fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            updated,
+            "// REVIEW [contract:README#1]: Falta documentar el comportamiento de esta funcion\r\nfn a() {}\r\nfn b() {}\nfn c() {}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_existing_file_permissions_on_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempdir().unwrap();
+        let script = base.path().join("run.sh");
+        fs::write(&script, "#!/usr/bin/env bash\necho ok\n").unwrap();
+        fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+
+        let ctx = WorkspaceContext::new(base.path(), &[base.path().to_path_buf()]).unwrap();
+        let mut store = EventStore::open_in_memory().unwrap();
+
+        insert_review_comments(
+            &ctx,
+            &mut store,
+            "main",
+            "run.sh",
+            &[ReviewCommentInput {
+                line: 2,
+                evidence_type: EvidenceType::Contract,
+                evidence_ref: "README#3".into(),
+                reason: "Validar argumentos antes de imprimir salida".into(),
+            }],
+        )
+        .unwrap();
+
+        let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn restores_original_file_if_sqlite_persistence_fails() {
+        let base = tempdir().unwrap();
+        let file = base.path().join("service.rs");
+        let original = "fn run() {\r\n    let x = 1;\r\n}\r\n";
+        fs::write(&file, original.as_bytes()).unwrap();
+
+        let ctx = WorkspaceContext::new(base.path(), &[base.path().to_path_buf()]).unwrap();
+        let mut store = EventStore::open_in_memory().unwrap();
+        store.force_read_only_for_test();
+
+        let err = insert_review_comments(
+            &ctx,
+            &mut store,
+            "main",
+            "service.rs",
+            &[ReviewCommentInput {
+                line: 2,
+                evidence_type: EvidenceType::Contract,
+                evidence_ref: "README#1".into(),
+                reason: "Falta validar el valor inicial antes de usarlo".into(),
+            }],
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, OrchestratorError::ReviewRejected(_)));
+        assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+    }
+
+    #[test]
     fn rejects_code_snippets_newlines_duplicates_and_unverified_evidence() {
         let base = tempdir().unwrap();
         let file = base.path().join("app.py");
         fs::write(&file, "def run():\n    return True\n").unwrap();
 
         let ctx = WorkspaceContext::new(base.path(), &[base.path().to_path_buf()]).unwrap();
-        let store = EventStore::open_in_memory().unwrap();
+        let mut store = EventStore::open_in_memory().unwrap();
 
-        // Unverified test evidence
         let err_ev = insert_review_comments(
             &ctx,
-            &store,
+            &mut store,
             "main",
             "app.py",
             &[ReviewCommentInput {
@@ -443,10 +590,9 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err_ev, OrchestratorError::ReviewRejected(_)));
 
-        // Code snippet inside reason
         let err_code = insert_review_comments(
             &ctx,
-            &store,
+            &mut store,
             "main",
             "app.py",
             &[ReviewCommentInput {
@@ -459,10 +605,9 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err_code, OrchestratorError::ReviewRejected(_)));
 
-        // Newline injection
         let err_nl = insert_review_comments(
             &ctx,
-            &store,
+            &mut store,
             "main",
             "app.py",
             &[ReviewCommentInput {
@@ -475,10 +620,9 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err_nl, OrchestratorError::ReviewRejected(_)));
 
-        // Valid insert followed by duplicate attempt
         insert_review_comments(
             &ctx,
-            &store,
+            &mut store,
             "main",
             "app.py",
             &[ReviewCommentInput {
@@ -492,7 +636,7 @@ mod tests {
 
         let err_dup = insert_review_comments(
             &ctx,
-            &store,
+            &mut store,
             "main",
             "app.py",
             &[ReviewCommentInput {
