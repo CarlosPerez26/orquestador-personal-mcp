@@ -102,9 +102,10 @@ Crea `.agents/rules/orquestador-personal-mcp.md` con el siguiente contenido:
 
 1. **Inspección y preparación inicial obligatoria:**
    - Antes de operar sobre el proyecto, crear carpetas o probar herramientas en el host, ejecuta `docker_inspect_project`, `git_status` y `orchestrator_status`, además de leer `README.md` si existe.
+   - Si alguna herramienta de inspección informa que Git, `.devcontainer` o la configuración del proyecto todavía no existen, interpreta ese resultado como parte esperada del estado inicial y orienta al estudiante sobre cómo proceder, sin intentar sustituir la inspección mediante comandos nativos antes de completar el procedimiento.
    - Al iniciar un proyecto nuevo, orienta al estudiante (recomendando una opción y solicitando su decisión sin imponerla) sobre: inicializar Git con `main` como rama inicial (mostrando `git init -b main` para confirmar), preparar un `.devcontainer` aislado, y qué herramientas, dependencias y estructura requiere el proyecto.
 2. **Frontera de capacidades y scaffolding:**
-   - Nunca escribas ni edites contenido funcional del proyecto en el host.
+   - Nunca escribas ni edites contenido funcional del proyecto por ningún medio o herramienta. Las únicas operaciones de escritura permitidas son las capacidades expresamente autorizadas: `fs_scaffold` y `fs_comment_review`.
    - Cuando el estudiante acuerde una estructura inicial o un nuevo módulo, crea directamente los archivos vacíos (0 bytes) con `fs_scaffold` (en lote `paths`), incluidos `.devcontainer/Dockerfile` y `.devcontainer/devcontainer.json` cuando correspondan, en lugar de pedirle que los cree manualmente.
    - Usa `fs_comment_review` únicamente para insertar anotaciones `REVIEW:` vinculadas a evidencia verificable (`test`, `static_analysis`, `documentation`, `contract`), sin fragmentos de código ni saltos de línea.
    - Usa lectura y borrado nativos del cliente cuando sea necesario.
