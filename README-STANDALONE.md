@@ -6,7 +6,7 @@ Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete conti
 
 ## 1. Directivas para el Agente de Arranque
 
-1. **Configuración estrictamente local:** prohibido registrar el servidor de forma global (`agy mcp add`, `~/.gemini/config/mcp_config.json`, etc.). Todos los archivos deben crearse dentro del directorio raíz del proyecto consumidor.
+1. **Configuración estrictamente local:** prohibido registrar el servidor de forma global (`agy mcp add`, `~/.gemini/config/mcp_config.json`, etc.). Todos los archivos de configuración deben crearse dentro del directorio raíz del proyecto consumidor.
 2. **Rutas absolutas:** obtén la ruta real del proyecto (`pwd`) para `--allowed-root` y `--db`, y la ruta absoluta del binario `orquestador-personal-mcp` (puede vivir en una carpeta padre compartida o en la raíz del proyecto).
 3. **Aplica la configuración según el cliente:**
    - **Antigravity CLI (`agy`):** crea `.agents/plugins/orq/`, `.agents/rules/orquestador-personal-mcp.md` y `.agents/hooks.json` (pasos 1, 2 y 3), y pide al usuario recargar `/mcp` para que el servidor y sus hooks tomen el control.
@@ -160,7 +160,7 @@ Crea `.agents/hooks.json` para bloquear las herramientas nativas de escritura/ed
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -c 'import json,re,sys; data=json.load(sys.stdin); cmd=str(data.get(\"tool_input\",{}).get(\"CommandLine\", data.get(\"tool_input\",{}).get(\"command\",\"\"))); bad=re.search(r\"(^|\\s)(>|>>|tee\\s|sed\\s+-i)\", cmd); print(json.dumps({\"decision\":\"deny\",\"reason\":\"Bloqueada escritura directa en archivo desde shell\"}) if bad else json.dumps({\"decision\":\"allow\"}))'",
+            "command": "python3 -c 'import json,re,sys; data=json.load(sys.stdin); cmd=str(data.get(\"tool_input\",{}).get(\"CommandLine\", data.get(\"tool_input\",{}).get(\"command\",\"\"))); bad=re.search(r\"(^|\\s|[;&|])(>|>>|tee\\s|sed\\s+-i|mkdir\\s|npm\\s+(create|init)\\b|npx\\s+create-|pnpm\\s+create\\b|yarn\\s+create\\b|bun\\s+create\\b|cargo\\s+(init|new)\\b)\", cmd); print(json.dumps({\"decision\":\"deny\",\"reason\":\"Bloqueada escritura directa, mkdir o generador en shell; usa fs_scaffold o explica la inicialización manual.\"}) if bad else json.dumps({\"decision\":\"allow\"}))'",
             "timeout": 5
           }
         ]

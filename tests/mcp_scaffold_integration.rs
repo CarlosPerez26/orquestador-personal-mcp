@@ -73,6 +73,11 @@ fn initialize_and_tools_list_expose_strict_fs_scaffold() {
         "orchestrator_check_changes",
         "fs_comment_review",
         "workflow_run_checks",
+        "docker_run_ephemeral",
+        "docker_check_clean",
+        "mkdir",
+        "npm create",
+        "cargo init",
     ] {
         assert!(
             instructions.contains(required),
