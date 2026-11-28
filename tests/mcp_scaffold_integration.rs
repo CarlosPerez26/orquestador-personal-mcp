@@ -206,6 +206,12 @@ fn enforces_initialization_and_jsonrpc_validation() {
             json!({
                 "jsonrpc": "2.0"
             }),
+            // ping before initialize -> -32002
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "ping"
+            }),
             // tools/list before initialize -> -32002
             json!({
                 "jsonrpc": "2.0",
@@ -237,7 +243,12 @@ fn enforces_initialization_and_jsonrpc_validation() {
                 "jsonrpc": "2.0",
                 "method": "notifications/initialized"
             }),
-            // Now tools/list succeeds
+            // Now ping and tools/list succeed
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "ping"
+            }),
             json!({
                 "jsonrpc": "2.0",
                 "id": 5,
@@ -246,15 +257,19 @@ fn enforces_initialization_and_jsonrpc_validation() {
         ],
     );
 
-    assert_eq!(responses.len(), 6);
+    assert_eq!(responses.len(), 8);
     assert_eq!(responses[0]["error"]["code"], -32600);
     assert_eq!(responses[1]["error"]["code"], -32600);
+    assert_eq!(responses[2]["id"], 10);
     assert_eq!(responses[2]["error"]["code"], -32002);
-    assert_eq!(responses[3]["id"], 3);
-    assert_eq!(responses[4]["error"]["code"], -32002);
+    assert_eq!(responses[3]["error"]["code"], -32002);
+    assert_eq!(responses[4]["id"], 3);
+    assert_eq!(responses[5]["error"]["code"], -32002);
     assert!(!base.path().join("blocked.rs").exists());
-    assert_eq!(responses[5]["id"], 5);
-    assert_eq!(responses[5]["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(responses[6]["id"], 11);
+    assert_eq!(responses[6]["result"], json!({}));
+    assert_eq!(responses[7]["id"], 5);
+    assert_eq!(responses[7]["result"]["tools"].as_array().unwrap().len(), 1);
 }
 
 #[test]

@@ -110,7 +110,13 @@ impl McpServer {
                     )
                 }
             }
-            "ping" => json_rpc_result(id, json!({})),
+            "ping" => {
+                if !self.initialized {
+                    json_rpc_error(id, -32002, "server not initialized")
+                } else {
+                    json_rpc_result(id, json!({}))
+                }
+            }
             "tools/list" => {
                 if !self.initialized {
                     json_rpc_error(id, -32002, "server not initialized")
