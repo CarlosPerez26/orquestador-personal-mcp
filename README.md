@@ -124,10 +124,11 @@ SQLite conserva un **historial completo de eventos *append-only* sin almacenar c
 - **`src/output.rs` y `src/docker_ops.rs`:** captura acotada en streaming (`head` + `tail` circular) e inspección/ejecución aislada `--rm` por proyecto con detección de colisiones en `.Mounts` y puertos.
 - **`src/workflow_ops.rs`:** ejecución de comandos exactos autorizados por ecosistema en `--rm`, clasificación determinista de `result_kind`, verificación `fingerprint_before == fingerprint_after` y registro `CHECKS_EXECUTED` en SQLite.
 - **`src/git_ops.rs`:** `git_status`, `git_diff`, `git_dep_graph` (heurístico por lenguaje), `git_branch_new`, `git_commit` (staging explícito 1:1, detector de secretos y evidencia `PASS`), `git_rebase_main` y `git_merge_ff`.
+- **`README-STANDALONE.md` y `scripts/package-standalone.sh`:** guía de arranque para que un agente externo cree `.agents/` (configuración MCP local, reglas y `hooks.json`) y script de empaquetado standalone (solo binario + `README.md` en `.tar.gz` + `SHA256SUMS`).
 
 ### Pendiente (próximos incrementos)
 - **Integración Git en `fingerprint.rs`:** lectura de `HEAD`, índice *staged* y reglas de `.gitignore`.
-- **Distribución y hooks:** `.agents/hooks.json`, guía de arranque `.md` y scripts de empaquetado standalone.
+- **Validación end-to-end con cliente MCP real:** probar el paquete standalone en un proyecto consumidor externo.
 - **Endurecimiento multiplataforma y de concurrencia:** mitigación completa contra TOCTOU, soporte específico de *reparse points* en Windows y endurecimiento estricto de Docker.
 
 ---

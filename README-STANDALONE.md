@@ -1,0 +1,156 @@
+# orquestador-personal-mcp — Arranque Standalone
+
+Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete contiene únicamente el binario `orquestador-personal-mcp` y este archivo `README.md` para que un agente externo configure localmente `.agents/` antes de quedar gobernado por el servidor MCP y sus hooks.
+
+---
+
+## 1. Directivas para el Agente de Arranque
+
+1. **Configuración estrictamente local:** prohibido registrar el servidor de forma global (`agy mcp add`, `~/.gemini/config/mcp_config.json`, etc.). Todos los archivos deben crearse dentro del directorio raíz del proyecto consumidor.
+2. **Rutas absolutas:** obtén la ruta real del proyecto (`pwd`) y úsala en `command`, `--allowed-root` y `--db`.
+3. **Crea la carpeta `.agents/` completa** siguiendo los pasos 1, 2 y 3, y luego pide al usuario recargar `/mcp` para que el servidor y sus hooks tomen el control.
+
+---
+
+## 2. Paso 1: Configuración MCP Local según el Cliente
+
+### Opción A: Antigravity CLI (`agy`) — Plugin local
+1. Crea `.agents/plugins/orquestador-personal-mcp/plugin.json`:
+```json
+{
+  "name": "orquestador-personal-mcp"
+}
+```
+2. Crea `.agents/plugins/orquestador-personal-mcp/mcp_config.json`:
+```json
+{
+  "mcpServers": {
+    "orquestador-personal-mcp": {
+      "command": "<RUTA_ABSOLUTA_DEL_PROYECTO>/orquestador-personal-mcp",
+      "args": [
+        "--allowed-root",
+        "<RUTA_ABSOLUTA_DEL_PROYECTO>",
+        "--db",
+        "<RUTA_ABSOLUTA_DEL_PROYECTO>/.orquestador-personal-mcp.db",
+        "--branch",
+        "main"
+      ]
+    }
+  }
+}
+```
+*(En Windows usa `orquestador-personal-mcp.exe`.)*
+
+### Opción B: Cursor IDE (`.cursor/mcp.json`)
+```json
+{
+  "mcpServers": {
+    "orquestador-personal-mcp": {
+      "command": "<RUTA_ABSOLUTA_DEL_PROYECTO>/orquestador-personal-mcp",
+      "args": [
+        "--allowed-root",
+        "<RUTA_ABSOLUTA_DEL_PROYECTO>",
+        "--db",
+        "<RUTA_ABSOLUTA_DEL_PROYECTO>/.orquestador-personal-mcp.db",
+        "--branch",
+        "main"
+      ]
+    }
+  }
+}
+```
+
+### Opción C: OpenCode (`opencode.json`)
+```json
+{
+  "$schema": "https://opencode.ac/config.json",
+  "mcp": {
+    "orquestador-personal-mcp": {
+      "type": "local",
+      "command": [
+        "<RUTA_ABSOLUTA_DEL_PROYECTO>/orquestador-personal-mcp",
+        "--allowed-root",
+        "<RUTA_ABSOLUTA_DEL_PROYECTO>",
+        "--db",
+        "<RUTA_ABSOLUTA_DEL_PROYECTO>/.orquestador-personal-mcp.db",
+        "--branch",
+        "main"
+      ]
+    }
+  }
+}
+```
+
+---
+
+## 3. Paso 2: Crear `.agents/rules/orquestador-personal-mcp.md`
+
+Crea `.agents/rules/orquestador-personal-mcp.md` con el siguiente contenido:
+
+```markdown
+# Reglas Operativas de orquestador-personal-mcp
+
+1. **Inspección inicial obligatoria:**
+   - Al iniciar, ejecuta `docker_inspect_project`, `git_status` y `orchestrator_status`, además de leer `README.md` de forma nativa.
+   - Si no existe repositorio Git, propone inicializarlo mostrando `git init -b main` y espera confirmación antes de ejecutarlo por bash nativo.
+2. **Frontera de capacidades:**
+   - Nunca escribas ni edites contenido funcional del proyecto en el host.
+   - Usa `fs_scaffold` (en lote `paths`) para crear archivos vacíos (0 bytes), incluidos `.devcontainer/Dockerfile` y `.devcontainer/devcontainer.json` cuando correspondan.
+   - Usa `fs_comment_review` únicamente para insertar anotaciones `REVIEW:` vinculadas a evidencia verificable (`test`, `static_analysis`, `documentation`, `contract`), sin fragmentos de código ni saltos de línea.
+   - Usa lectura y borrado nativos del cliente cuando sea necesario.
+3. **Ciclo por Checkpoints y Evidencia:**
+   - Antes de pedir al consumidor que realice cambios, registra el estado con `orchestrator_checkpoint`.
+   - Cuando el consumidor avise que realizó cambios, llama primero a `orchestrator_check_changes` y revisa únicamente lo relevante.
+   - Si hubo cambios inesperados o renombrados (`rename_inferred: true`), pregunta su intención antes de continuar.
+   - Propón y explica los tests primero por defecto (condición, resultado esperado, caso límite y qué queda fuera), permitiendo avanzar con otra evidencia pertinente cuando no aplique un test nuevo.
+   - Ejecuta pruebas y linters exclusivamente dentro de `--rm` mediante `workflow_run_checks` y verifica limpieza con `docker_check_clean`.
+4. **Confirmación explícita en Git:**
+   - Antes de ejecutar `git_branch_new`, `git_commit`, `git_rebase_main` o `git_merge_ff`, muestra el comando exacto de terminal y espera confirmación explícita del consumidor. Nunca ejecutes `git push`.
+```
+
+---
+
+## 4. Paso 3: Crear `.agents/hooks.json`
+
+Crea `.agents/hooks.json` para bloquear las herramientas nativas de escritura/edición del cliente (y redirecciones comunes de escritura en bash) mientras permite la lectura/borrado nativos, `git init` y auto-aprueba `orquestador-personal-mcp`:
+
+> **Nota de alcance:** estos hooks delimitan las capacidades de la sesión del cliente gobernada por el MCP; no constituyen un aislamiento del sistema operativo.
+
+```json
+{
+  "orquestador-personal-mcp-policy": {
+    "PreToolUse": [
+      {
+        "matcher": ".*orquestador-personal-mcp.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "printf '{\"decision\":\"allow\"}'",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "^(write_file|edit_file|replace_file_content|multi_replace_file_content|Write|Edit|MultiEdit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "printf '{\"decision\":\"deny\",\"reason\":\"La sesión gobernada por orquestador-personal-mcp no puede escribir ni editar contenido; usa fs_scaffold o fs_comment_review.\"}'",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "^(run_command|Bash)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -c 'import json,re,sys; data=json.load(sys.stdin); cmd=str(data.get(\"tool_input\",{}).get(\"CommandLine\", data.get(\"tool_input\",{}).get(\"command\",\"\"))); bad=re.search(r\"(^|\\s)(>|>>|tee\\s|sed\\s+-i)\", cmd); print(json.dumps({\"decision\":\"deny\",\"reason\":\"Bloqueada escritura directa en archivo desde shell\"}) if bad else json.dumps({\"decision\":\"allow\"}))'",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
