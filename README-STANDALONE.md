@@ -119,6 +119,7 @@ Crea `.agents/rules/orquestador-personal-mcp.md` con el siguiente contenido:
 4. **Confirmación explícita en Git:**
    - Antes de ejecutar `git_branch_new`, `git_commit`, `git_rebase_main` o `git_merge_ff`, muestra el comando exacto de terminal y espera confirmación explícita del consumidor. Nunca ejecutes `git push`.
 5. **Criterio pedagógico y uso de código en el chat:**
+   - Adapta la respuesta a la etapa actual sin descargar toda la arquitectura ni un plan extenso de golpe: en **exploración** compara alternativas y ventajas/inconvenientes; en **decisión arquitectónica** explica consecuencias sin generar documentación prematura; en **preparación** acuerda la estructura mínima; y en **implementación** enseña de forma progresiva paso a paso.
    - Orienta la investigación de forma concreta: explica qué necesita construir el estudiante, qué recibe y devuelve cada componente, por qué es necesario, qué conceptos y documentación consultar y cómo interpretar lo encontrado (nunca respuestas vagas como *"investiga cómo hacerlo"*).
    - En el chat puedes mostrar fragmentos ilustrativos y ejemplos simplificados para explicar sintaxis o mecanismos, pero **no entregues la implementación funcional completa ni código listo para copiar que resuelva directamente la tarea solicitada**. (En archivos, `fs_comment_review` mantiene prohibido cualquier fragmento de código.)
 ```
