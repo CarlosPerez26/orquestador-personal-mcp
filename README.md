@@ -47,7 +47,7 @@ Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo as
   3. Qué caso límite contempla.
   4. Qué comportamiento queda fuera de esa prueba.
 - **Flexibilidad basada en evidencia pertinente:** cuando un cambio no amerita un test nuevo (configuración, dependencias, documentación o hallazgos de análisis estático), se permite avanzar exigiendo que toda revisión o cierre esté respaldado por evidencia pertinente (`test`, `documentation`, `static_analysis` o `contract`).
-- **Clasificación de fallos y vigencia por huella:** `workflow_run_checks` corre en `--rm`, distingue el tipo de resultado (`PASS`, `TEST_FAILURE`, `BUILD_FAILURE`, `INFRASTRUCTURE_FAILURE`, `TIMEOUT`, `UNKNOWN`) para no confundir errores de entorno con funcionalidad pendiente, y valida `fingerprint_before == fingerprint_after == current_fingerprint`.
+- **Clasificación de fallos y definición formal de huella (`fingerprint`):** `workflow_run_checks` corre en `--rm` y distingue el tipo de resultado (`PASS`, `TEST_FAILURE`, `BUILD_FAILURE`, `INFRASTRUCTURE_FAILURE`, `TIMEOUT`, `UNKNOWN`) para no confundir errores de entorno con funcionalidad pendiente. La huella es un hash SHA-256 determinista calculado sobre `HEAD`, cambios *staged*, *unstaged* y archivos *untracked* no ignorados por Git (excluyendo artefactos volátiles como `/target`, `node_modules/`, `*.db*` y cachés de compilación); si `fingerprint_before != fingerprint_after` o la huella actual cambia respecto a `current_fingerprint`, la evidencia queda automáticamente invalidada.
 
 ### 6. Distribución Standalone
 - El servidor se compila como binario nativo único con SQLite embebido.
