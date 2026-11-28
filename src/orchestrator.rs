@@ -104,8 +104,28 @@ pub fn create_checkpoint(
     let mut seen = HashSet::new();
     let mut normalized_expected = Vec::with_capacity(expected_files.len());
     for entry in expected_files {
-        ctx.resolve_relative_path(&entry.path)?;
-        let norm = entry.path.replace('\\', "/");
+        let abs = ctx.resolve_relative_path(&entry.path)?;
+        let meta = fs::symlink_metadata(&abs).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                OrchestratorError::InvalidInput(format!(
+                    "expected file does not exist: {}",
+                    entry.path
+                ))
+            } else {
+                OrchestratorError::Io(e)
+            }
+        })?;
+        if !meta.is_file() {
+            return Err(OrchestratorError::InvalidInput(format!(
+                "expected path is not a regular file: {}",
+                entry.path
+            )));
+        }
+
+        let rel = abs
+            .strip_prefix(ctx.root())
+            .map_err(|e| OrchestratorError::InvalidInput(e.to_string()))?;
+        let norm = normalize_path_str(rel);
         if !seen.insert(norm.clone()) {
             return Err(OrchestratorError::InvalidInput(format!(
                 "duplicate expected file path: {}",
@@ -425,6 +445,12 @@ fn walk_physical(
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
 
+        if meta.file_type().is_symlink() {
+            return Err(OrchestratorError::SymlinkRejected(
+                path.display().to_string(),
+            ));
+        }
+
         if meta.is_dir() {
             if VOLATILE_DIRS.contains(&name_str.as_ref()) {
                 continue;
@@ -595,5 +621,73 @@ mod tests {
         let status_after = project_status(&ctx, &store, "main").unwrap();
         assert!(status_after.open_reviews.is_empty());
         assert_eq!(status_after.total_events, 4);
+    }
+
+    #[test]
+    fn normalizes_dot_slash_expected_path_and_detects_modification() {
+        let base = tempdir().unwrap();
+        fs::create_dir_all(base.path().join("src")).unwrap();
+        fs::write(base.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let ctx = WorkspaceContext::new(base.path(), &[base.path().to_path_buf()]).unwrap();
+        let mut store = EventStore::open_in_memory().unwrap();
+
+        create_checkpoint(
+            &ctx,
+            &mut store,
+            "main",
+            "normalize path",
+            &[ExpectedFileInput {
+                path: "./src/main.rs".into(),
+                expected_role: "entry".into(),
+            }],
+        )
+        .unwrap();
+
+        fs::write(
+            base.path().join("src/main.rs"),
+            "fn main() { let x = 1; }\n",
+        )
+        .unwrap();
+        let report = check_changes(&ctx, &mut store, "main").unwrap();
+        assert_eq!(report.modified_expected, vec!["src/main.rs"]);
+        assert!(report.untouched_expected.is_empty());
+        assert!(report.unexpected_modified.is_empty());
+    }
+
+    #[test]
+    fn rejects_missing_expected_file_on_checkpoint() {
+        let base = tempdir().unwrap();
+        let ctx = WorkspaceContext::new(base.path(), &[base.path().to_path_buf()]).unwrap();
+        let mut store = EventStore::open_in_memory().unwrap();
+
+        let err = create_checkpoint(
+            &ctx,
+            &mut store,
+            "main",
+            "missing file",
+            &[ExpectedFileInput {
+                path: "src/missing.rs".into(),
+                expected_role: "impl".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err, OrchestratorError::InvalidInput(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_during_snapshot_capture() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        symlink(outside.path(), base.path().join("link")).unwrap();
+
+        let ctx = WorkspaceContext::new(base.path(), &[base.path().to_path_buf()]).unwrap();
+        let mut store = EventStore::open_in_memory().unwrap();
+
+        let err = create_checkpoint(&ctx, &mut store, "main", "symlink check", &[]).unwrap_err();
+        assert!(matches!(err, OrchestratorError::SymlinkRejected(_)));
     }
 }
