@@ -50,7 +50,7 @@ Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete conti
 {
   "mcpServers": {
     "orquestador-personal-mcp": {
-      "command": "<RUTA_ABSOLUTA_DEL_PROYECTO>/orquestador-personal-mcp",
+      "command": "<RUTA_ABSOLUTA_DEL_BINARIO>/orquestador-personal-mcp",
       "args": [
         "--allowed-root",
         "<RUTA_ABSOLUTA_DEL_PROYECTO>",
@@ -73,7 +73,7 @@ Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete conti
       "orquestador-personal-mcp": {
         "type": "local",
         "command": [
-          "<RUTA_ABSOLUTA_DEL_PROYECTO>/orquestador-personal-mcp",
+          "<RUTA_ABSOLUTA_DEL_BINARIO>/orquestador-personal-mcp",
           "--allowed-root",
           "<RUTA_ABSOLUTA_DEL_PROYECTO>",
           "--db",
@@ -89,7 +89,7 @@ Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete conti
 
 ### Soporte real de reglas y hooks por cliente
 Conectar el servidor MCP no activa automáticamente las restricciones de sesión en todos los clientes:
-- **Antigravity CLI (`agy`):** carga de forma nativa `.agents/plugins/orquestador-personal-mcp/`, `.agents/rules/orquestador-personal-mcp.md` y `.agents/hooks.json` (MCP + restricciones de sesión activos).
+- **Antigravity CLI (`agy`):** carga de forma nativa `.agents/plugins/orq/`, `.agents/rules/orquestador-personal-mcp.md` y `.agents/hooks.json` (MCP + restricciones de sesión activos).
 - **Cursor IDE y OpenCode:** las configuraciones anteriores conectan únicamente el servidor MCP, pero **no cargan automáticamente `.agents/rules/` ni `.agents/hooks.json`**. En esos clientes debes configurar manualmente sus reglas o políticas de permisos equivalentes (por ejemplo `.cursor/rules/` o permisos de herramientas en OpenCode) si deseas replicar el bloqueo de escritura/edición nativa.
 
 ---
@@ -127,13 +127,13 @@ Crea `.agents/rules/orquestador-personal-mcp.md` con el siguiente contenido:
 
 ## 4. Paso 3: Crear `.agents/hooks.json`
 
-Crea `.agents/hooks.json` para bloquear las herramientas nativas de escritura/edición del cliente (y redirecciones comunes de escritura en bash) mientras permite la lectura/borrado nativos, `git init` y auto-aprueba `orquestador-personal-mcp`:
+Crea `.agents/hooks.json` para bloquear las herramientas nativas de escritura/edición del cliente (y redirecciones comunes de escritura en bash) mientras permite la lectura/borrado nativos, `git init` y auto-aprueba las herramientas del servidor MCP `orq`:
 
 > **Nota de alcance:** estos hooks delimitan las capacidades de la sesión del cliente gobernada por el MCP; no constituyen un aislamiento del sistema operativo.
 
 ```json
 {
-  "orquestador-personal-mcp-policy": {
+  "orq-policy": {
     "PreToolUse": [
       {
         "matcher": ".*orq.*",
