@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
+use crate::db::EventStore;
 use crate::mcp::tools::{call_tool, tool_definitions, ToolCallError};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -10,14 +11,23 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 /// Minimal line-delimited JSON-RPC 2.0 MCP server over stdio.
 pub struct McpServer {
     allowed_roots: Vec<PathBuf>,
+    store: EventStore,
+    branch: String,
     initialize_received: bool,
     initialized: bool,
 }
 
 impl McpServer {
     pub fn new(allowed_roots: Vec<PathBuf>) -> Self {
+        let store = EventStore::open_in_memory().expect("in-memory sqlite initialization");
+        Self::with_store(allowed_roots, store, "main".to_string())
+    }
+
+    pub fn with_store(allowed_roots: Vec<PathBuf>, store: EventStore, branch: String) -> Self {
         Self {
             allowed_roots,
+            store,
+            branch,
             initialize_received: false,
             initialized: false,
         }
@@ -153,7 +163,7 @@ impl McpServer {
 
         let args = obj.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
-        match call_tool(name, &args, &self.allowed_roots) {
+        match call_tool(name, &args, &self.allowed_roots, &self.store, &self.branch) {
             Ok(result) => json_rpc_result(
                 id,
                 json!({

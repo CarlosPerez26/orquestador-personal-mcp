@@ -1,0 +1,508 @@
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::db::{EventKind, EventStore};
+use crate::error::OrchestratorError;
+use crate::fingerprint::{compute_functional_fingerprint, is_review_annotation_line};
+use crate::workspace::WorkspaceContext;
+
+/// Supported evidence categories for `fs_comment_review`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceType {
+    Test,
+    Documentation,
+    StaticAnalysis,
+    Contract,
+}
+
+impl EvidenceType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Test => "test",
+            Self::Documentation => "documentation",
+            Self::StaticAnalysis => "static_analysis",
+            Self::Contract => "contract",
+        }
+    }
+}
+
+/// Single review annotation item targeting a 1-indexed line in an existing file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCommentInput {
+    pub line: usize,
+    pub evidence_type: EvidenceType,
+    pub evidence_ref: String,
+    pub reason: String,
+}
+
+/// Metadata returned for each inserted `REVIEW:` annotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsertedReview {
+    pub line: usize,
+    pub comment_line: String,
+    pub event_id: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CommentStyle {
+    LinePrefix(&'static str),
+    HtmlComment,
+}
+
+impl CommentStyle {
+    fn format_review(&self, indent: &str, item: &ReviewCommentInput) -> String {
+        let tag = format!(
+            "REVIEW [{}:{}]: {}",
+            item.evidence_type.as_str(),
+            item.evidence_ref.trim(),
+            item.reason.trim()
+        );
+        match self {
+            Self::LinePrefix(prefix) => format!("{indent}{prefix} {tag}"),
+            Self::HtmlComment => format!("{indent}<!-- {tag} -->"),
+        }
+    }
+}
+
+/// Inserts evidence-linked `REVIEW:` comments above target lines without altering existing code.
+/// Validates all comments, evidence references, and non-duplication before writing atomically,
+/// then appends `REVIEW_ADDED` events to `EventStore`.
+pub fn insert_review_comments(
+    ctx: &WorkspaceContext,
+    store: &EventStore,
+    branch: &str,
+    rel_path: &str,
+    comments: &[ReviewCommentInput],
+) -> Result<Vec<InsertedReview>, OrchestratorError> {
+    if comments.is_empty() {
+        return Err(OrchestratorError::InvalidInput(
+            "comments list cannot be empty".to_string(),
+        ));
+    }
+
+    let abs_path = ctx.resolve_relative_path(rel_path)?;
+    let meta = fs::symlink_metadata(&abs_path)?;
+    if !meta.is_file() {
+        return Err(OrchestratorError::InvalidInput(format!(
+            "target path is not a regular file: {rel_path}"
+        )));
+    }
+
+    let style = comment_style_for_path(&abs_path)?;
+    let raw = fs::read_to_string(&abs_path).map_err(|e| {
+        OrchestratorError::InvalidInput(format!("target file must be valid UTF-8: {e}"))
+    })?;
+
+    let ends_with_newline = raw.ends_with('\n');
+    let mut lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
+    if lines.is_empty() {
+        return Err(OrchestratorError::ReviewRejected(
+            "cannot annotate an empty file".to_string(),
+        ));
+    }
+
+    let current_fp = compute_functional_fingerprint(ctx, &[])?;
+    let events = store.list_events(ctx.workspace_id(), branch)?;
+
+    let mut seen_lines = HashSet::new();
+    for item in comments {
+        if item.line == 0 || item.line > lines.len() {
+            return Err(OrchestratorError::InvalidInput(format!(
+                "line {} out of bounds (1..={})",
+                item.line,
+                lines.len()
+            )));
+        }
+        if !seen_lines.insert(item.line) {
+            return Err(OrchestratorError::InvalidInput(format!(
+                "duplicate target line in batch: {}",
+                item.line
+            )));
+        }
+
+        validate_comment_text(&item.evidence_ref, &item.reason)?;
+        validate_evidence_ref(item, &events, &current_fp)?;
+
+        let target_line = &lines[item.line - 1];
+        if is_review_annotation_line(target_line) {
+            return Err(OrchestratorError::ReviewRejected(format!(
+                "line {} already contains a REVIEW annotation",
+                item.line
+            )));
+        }
+        if item.line > 1 && is_review_annotation_line(&lines[item.line - 2]) {
+            return Err(OrchestratorError::ReviewRejected(format!(
+                "line {} already has an adjacent REVIEW annotation above it",
+                item.line
+            )));
+        }
+    }
+
+    let mut sorted: Vec<ReviewCommentInput> = comments.to_vec();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.line));
+
+    let mut planned_inserts = Vec::with_capacity(sorted.len());
+    for item in sorted {
+        let indent: String = lines[item.line - 1]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let formatted = style.format_review(&indent, &item);
+        lines.insert(item.line - 1, formatted.clone());
+        planned_inserts.push((item, formatted));
+    }
+
+    let mut new_content = lines.join("\n");
+    if ends_with_newline {
+        new_content.push('\n');
+    }
+
+    atomic_write_file(&abs_path, new_content.as_bytes())?;
+
+    let mut results = Vec::with_capacity(planned_inserts.len());
+    for (item, formatted) in planned_inserts.into_iter().rev() {
+        let event = store.append_event(
+            ctx.workspace_id(),
+            branch,
+            EventKind::ReviewAdded,
+            &json!({
+                "file": rel_path.replace('\\', "/"),
+                "line": item.line,
+                "evidence_type": item.evidence_type.as_str(),
+                "evidence_ref": item.evidence_ref.trim(),
+                "reason": item.reason.trim(),
+                "functional_fingerprint": current_fp,
+            }),
+        )?;
+        results.push(InsertedReview {
+            line: item.line,
+            comment_line: formatted,
+            event_id: event.id,
+        });
+    }
+
+    Ok(results)
+}
+
+fn comment_style_for_path(path: &Path) -> Result<CommentStyle, OrchestratorError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| {
+            OrchestratorError::InvalidInput("target file must have a supported extension".into())
+        })?;
+
+    match ext.as_str() {
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "h" | "cpp" | "hpp" | "java" | "kt"
+        | "swift" => Ok(CommentStyle::LinePrefix("//")),
+        "py" | "sh" | "bash" | "toml" | "yaml" | "yml" | "rb" => Ok(CommentStyle::LinePrefix("#")),
+        "sql" | "lua" => Ok(CommentStyle::LinePrefix("--")),
+        "md" | "html" | "xml" | "svelte" => Ok(CommentStyle::HtmlComment),
+        _ => Err(OrchestratorError::InvalidInput(format!(
+            "unsupported file extension for review comments: .{ext}"
+        ))),
+    }
+}
+
+fn validate_comment_text(evidence_ref: &str, reason: &str) -> Result<(), OrchestratorError> {
+    let ref_trimmed = evidence_ref.trim();
+    let reason_trimmed = reason.trim();
+
+    if ref_trimmed.is_empty() {
+        return Err(OrchestratorError::ReviewRejected(
+            "evidence_ref cannot be empty".to_string(),
+        ));
+    }
+    if reason_trimmed.len() < 8 {
+        return Err(OrchestratorError::ReviewRejected(
+            "reason is too short; explain what is wrong and what to fix".to_string(),
+        ));
+    }
+    if ref_trimmed.contains('\n')
+        || ref_trimmed.contains('\r')
+        || reason_trimmed.contains('\n')
+        || reason_trimmed.contains('\r')
+    {
+        return Err(OrchestratorError::ReviewRejected(
+            "newlines are not allowed in review comments".to_string(),
+        ));
+    }
+    if contains_code_snippet(reason_trimmed) {
+        return Err(OrchestratorError::ReviewRejected(
+            "code snippets are not allowed inside REVIEW comments".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn contains_code_snippet(text: &str) -> bool {
+    if text.contains('`')
+        || text.contains('{')
+        || text.contains('}')
+        || text.contains(';')
+        || text.contains("=>")
+    {
+        return true;
+    }
+
+    let lower = text.to_ascii_lowercase();
+    ["fn ", "def ", "function ", "class ", "let mut "]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+fn validate_evidence_ref(
+    item: &ReviewCommentInput,
+    events: &[crate::db::EventRecord],
+    current_fp: &str,
+) -> Result<(), OrchestratorError> {
+    let reference = item.evidence_ref.trim();
+    match item.evidence_type {
+        EvidenceType::Test | EvidenceType::StaticAnalysis => {
+            let matching = events.iter().rev().find(|ev| {
+                ev.event_kind == EventKind::ChecksExecuted
+                    && (ev.id.to_string() == reference
+                        || format!("run_{}", ev.id) == reference
+                        || ev.payload.get("check_ref").and_then(|v| v.as_str()) == Some(reference))
+            });
+
+            let Some(ev) = matching else {
+                return Err(OrchestratorError::ReviewRejected(format!(
+                    "no recorded CHECKS_EXECUTED evidence matching '{reference}'"
+                )));
+            };
+
+            let recorded_fp = ev
+                .payload
+                .get("functional_fingerprint")
+                .and_then(|v| v.as_str());
+            if recorded_fp != Some(current_fp) {
+                return Err(OrchestratorError::ReviewRejected(format!(
+                    "evidence '{reference}' fingerprint does not match current functional state"
+                )));
+            }
+            Ok(())
+        }
+        EvidenceType::Documentation => {
+            let has_version_and_section = reference.contains('@') && reference.contains('#');
+            if !has_version_and_section {
+                return Err(OrchestratorError::ReviewRejected(
+                    "documentation evidence_ref must identify source@version#section".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        EvidenceType::Contract => {
+            let matches_checkpoint = events.iter().any(|ev| {
+                ev.event_kind == EventKind::CheckpointCreated
+                    && (ev.id.to_string() == reference
+                        || format!("checkpoint_{}", ev.id) == reference)
+            });
+            let matches_contract_ref =
+                reference.starts_with("contract:") || reference.starts_with("README#");
+            if !matches_checkpoint && !matches_contract_ref {
+                return Err(OrchestratorError::ReviewRejected(format!(
+                    "contract evidence_ref '{reference}' must match a CHECKPOINT_CREATED event or contract/README section"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), OrchestratorError> {
+    let parent = target.parent().ok_or_else(|| {
+        OrchestratorError::InvalidInput("target file has no parent directory".to_string())
+    })?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| OrchestratorError::InvalidInput("invalid target file name".to_string()))?;
+
+    let tmp_path = parent.join(format!(".{file_name}.review.tmp.{}", std::process::id()));
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut tmp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        tmp.write_all(bytes)?;
+        tmp.sync_all()?;
+        fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(OrchestratorError::Io(e));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn inserts_comments_bottom_up_without_altering_code_or_functional_fingerprint() {
+        let base = tempdir().unwrap();
+        let file = base.path().join("auth.rs");
+        fs::write(
+            &file,
+            "fn verify(token: &str) -> bool {\n    let ok = !token.is_empty();\n    ok\n}\n",
+        )
+        .unwrap();
+
+        let ctx = WorkspaceContext::new(base.path(), &[base.path().to_path_buf()]).unwrap();
+        let fp_before = compute_functional_fingerprint(&ctx, &[]).unwrap();
+        let store = EventStore::open_in_memory().unwrap();
+        let check_ev = store
+            .append_event(
+                ctx.workspace_id(),
+                "main",
+                EventKind::ChecksExecuted,
+                &json!({
+                    "result_kind": "TEST_FAILURE",
+                    "functional_fingerprint": fp_before,
+                    "check_ref": "tests::rejects_revoked"
+                }),
+            )
+            .unwrap();
+
+        let inserted = insert_review_comments(
+            &ctx,
+            &store,
+            "main",
+            "auth.rs",
+            &[
+                ReviewCommentInput {
+                    line: 2,
+                    evidence_type: EvidenceType::Test,
+                    evidence_ref: format!("run_{}", check_ev.id),
+                    reason: "Falta validar si el token fue revocado antes de aceptarlo".into(),
+                },
+                ReviewCommentInput {
+                    line: 3,
+                    evidence_type: EvidenceType::Documentation,
+                    evidence_ref: "auth-spec@v1#revocation".into(),
+                    reason: "Asegurar que el retorno refleje el estado de revocacion".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(inserted.len(), 2);
+        let updated = fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            updated,
+            format!(
+                "fn verify(token: &str) -> bool {{\n    // REVIEW [test:run_{}]: Falta validar si el token fue revocado antes de aceptarlo\n    let ok = !token.is_empty();\n    // REVIEW [documentation:auth-spec@v1#revocation]: Asegurar que el retorno refleje el estado de revocacion\n    ok\n}}\n",
+                check_ev.id
+            )
+        );
+
+        let fp_after = compute_functional_fingerprint(&ctx, &[]).unwrap();
+        assert_eq!(fp_before, fp_after);
+
+        let events = store.list_events(ctx.workspace_id(), "main").unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1].event_kind, EventKind::ReviewAdded);
+        assert_eq!(events[2].event_kind, EventKind::ReviewAdded);
+    }
+
+    #[test]
+    fn rejects_code_snippets_newlines_duplicates_and_unverified_evidence() {
+        let base = tempdir().unwrap();
+        let file = base.path().join("app.py");
+        fs::write(&file, "def run():\n    return True\n").unwrap();
+
+        let ctx = WorkspaceContext::new(base.path(), &[base.path().to_path_buf()]).unwrap();
+        let store = EventStore::open_in_memory().unwrap();
+
+        // Unverified test evidence
+        let err_ev = insert_review_comments(
+            &ctx,
+            &store,
+            "main",
+            "app.py",
+            &[ReviewCommentInput {
+                line: 2,
+                evidence_type: EvidenceType::Test,
+                evidence_ref: "run_999".into(),
+                reason: "El test falla por valor incorrecto".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err_ev, OrchestratorError::ReviewRejected(_)));
+
+        // Code snippet inside reason
+        let err_code = insert_review_comments(
+            &ctx,
+            &store,
+            "main",
+            "app.py",
+            &[ReviewCommentInput {
+                line: 2,
+                evidence_type: EvidenceType::Contract,
+                evidence_ref: "README#5".into(),
+                reason: "Cambia esto por `return False` ahora".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err_code, OrchestratorError::ReviewRejected(_)));
+
+        // Newline injection
+        let err_nl = insert_review_comments(
+            &ctx,
+            &store,
+            "main",
+            "app.py",
+            &[ReviewCommentInput {
+                line: 2,
+                evidence_type: EvidenceType::Contract,
+                evidence_ref: "README#5".into(),
+                reason: "Primera linea\nreturn False".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err_nl, OrchestratorError::ReviewRejected(_)));
+
+        // Valid insert followed by duplicate attempt
+        insert_review_comments(
+            &ctx,
+            &store,
+            "main",
+            "app.py",
+            &[ReviewCommentInput {
+                line: 2,
+                evidence_type: EvidenceType::Contract,
+                evidence_ref: "README#5".into(),
+                reason: "El retorno debe depender de la validacion previa".into(),
+            }],
+        )
+        .unwrap();
+
+        let err_dup = insert_review_comments(
+            &ctx,
+            &store,
+            "main",
+            "app.py",
+            &[ReviewCommentInput {
+                line: 3,
+                evidence_type: EvidenceType::Contract,
+                evidence_ref: "README#5".into(),
+                reason: "Otra observacion en la misma linea".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err_dup, OrchestratorError::ReviewRejected(_)));
+    }
+}
