@@ -118,14 +118,15 @@ SQLite conserva un **historial completo de eventos *append-only* sin almacenar c
 - **`src/fs_scaffold.rs`:** creación de archivos vacíos (0 bytes) en lote con prevalidación atómica y rollback *best-effort* de archivos y directorios nuevos creados.
 - **`src/fingerprint.rs`:** huella determinista del filesystem actual (excluyendo líneas `REVIEW:` y artefactos volátiles) con propagación de errores de E/S distintos de `NotFound` en `declared_ignored_inputs` (al recorrer el filesystem directamente, aún no filtra por `.gitignore`, por lo que `.env.local` también entra en el recorrido general hasta integrar Git).
 - **`src/db.rs`:** persistencia *append-only* de eventos en SQLite (`WAL`).
-- **`src/mcp/` y `src/main.rs`:** servidor MCP JSON-RPC 2.0 sobre `stdio` (mensajes delimitados por líneas, con validación de inicialización `initialize` + `notifications/initialized`) que expone **8 de las 16 herramientas del catálogo contractual (`fs_scaffold`, `fs_comment_review`, `orchestrator_checkpoint`, `orchestrator_check_changes`, `orchestrator_status`, `docker_inspect_project`, `docker_run_ephemeral`, `docker_check_clean`)**, validadas con pruebas de integración y subproceso stdio real.
+- **`src/mcp/` y `src/main.rs`:** servidor MCP JSON-RPC 2.0 sobre `stdio` (mensajes delimitados por líneas, con validación de inicialización `initialize` + `notifications/initialized`) que expone **9 de las 16 herramientas del catálogo contractual (`fs_scaffold`, `fs_comment_review`, `orchestrator_checkpoint`, `orchestrator_check_changes`, `orchestrator_status`, `docker_inspect_project`, `docker_run_ephemeral`, `docker_check_clean`, `workflow_run_checks`)**, validadas con pruebas de integración y subproceso stdio real.
 - **`src/fs_comment_review.rs`:** inserción en lote (de abajo hacia arriba) de comentarios `REVIEW:` inmutables vinculados a evidencia verificable contra `EventStore`, rechazando saltos de línea, fragmentos de código y duplicados.
 - **`src/orchestrator.rs`:** creación de checkpoints con hashes físicos y huella funcional, detección de cambios (`modified`, `untouched`, `deleted`, `renamed_*` heurístico, `unexpected`, `untracked`) y proyección de estado desde eventos *append-only*.
 - **`src/output.rs` y `src/docker_ops.rs`:** captura acotada en streaming (`head` + `tail` circular) e inspección/ejecución aislada `--rm` por proyecto con detección de colisiones en `.Mounts` y puertos.
+- **`src/workflow_ops.rs`:** ejecución de comandos exactos autorizados por ecosistema en `--rm`, clasificación determinista de `result_kind`, verificación `fingerprint_before == fingerprint_after` y registro `CHECKS_EXECUTED` en SQLite.
 
 ### Pendiente (próximos incrementos)
 - **Integración Git en `fingerprint.rs`:** lectura de `HEAD`, índice *staged* y reglas de `.gitignore`, junto con herramientas `git_*`.
-- **Herramientas MCP restantes (8 de 16):** `workflow_run_checks`, `git_*`, `.agents/hooks.json` y empaquetado standalone.
+- **Herramientas MCP restantes (7 de 16):** `git_*`, `.agents/hooks.json` y empaquetado standalone.
 - **Endurecimiento multiplataforma y de concurrencia:** mitigación completa contra TOCTOU, soporte específico de *reparse points* en Windows y endurecimiento estricto de Docker.
 
 ---

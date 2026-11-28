@@ -11,6 +11,7 @@ use crate::docker_ops::{
 use crate::fs_comment_review::{insert_review_comments, EvidenceType, ReviewCommentInput};
 use crate::fs_scaffold::scaffold_empty_files;
 use crate::orchestrator::{check_changes, create_checkpoint, project_status, ExpectedFileInput};
+use crate::workflow_ops::run_checks;
 use crate::workspace::WorkspaceContext;
 
 /// Strict MCP tool metadata definition.
@@ -218,6 +219,24 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "workflow_run_checks",
+            description: "Ejecuta un comando exacto autorizado por ecosistema dentro del contenedor --rm del proyecto, clasifica result_kind, verifica fingerprint_before == fingerprint_after y registra CHECKS_EXECUTED en SQLite.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": { "type": "string", "minLength": 1 },
+                    "command": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "minItems": 1
+                    },
+                    "timeout_seconds": { "type": "integer", "minimum": 5, "maximum": 600 }
+                },
+                "required": ["workspace_path", "command"],
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -242,6 +261,7 @@ pub fn call_tool(
         "docker_inspect_project" => call_docker_inspect_project(args, allowed_roots),
         "docker_run_ephemeral" => call_docker_run_ephemeral(args, allowed_roots),
         "docker_check_clean" => call_docker_check_clean(args, allowed_roots),
+        "workflow_run_checks" => call_workflow_run_checks(args, allowed_roots, store, branch),
         _ => Err(ToolCallError::InvalidParams(format!(
             "unknown tool: {name}"
         ))),
@@ -565,6 +585,67 @@ fn call_docker_run_ephemeral(
             use_running_session,
             timeout_seconds,
         },
+    )
+    .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+
+    serde_json::to_value(report).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_workflow_run_checks(
+    args: &Value,
+    allowed_roots: &[PathBuf],
+    store: &mut EventStore,
+    branch: &str,
+) -> Result<Value, ToolCallError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolCallError::InvalidParams("arguments must be a JSON object".into()))?;
+
+    for key in obj.keys() {
+        if key != "workspace_path" && key != "command" && key != "timeout_seconds" {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument: {key}"
+            )));
+        }
+    }
+
+    let workspace_path = require_non_empty_str(obj.get("workspace_path"), "workspace_path")?;
+    let cmd_arr = obj
+        .get("command")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| {
+            ToolCallError::InvalidParams("command must be a non-empty array of strings".into())
+        })?;
+
+    let mut command = Vec::with_capacity(cmd_arr.len());
+    for item in cmd_arr {
+        let s = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+            ToolCallError::InvalidParams("each command item must be a non-empty string".into())
+        })?;
+        command.push(s.to_string());
+    }
+
+    let timeout_seconds = match obj.get("timeout_seconds") {
+        None => 120,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (5..=600).contains(n))
+            .ok_or_else(|| {
+                ToolCallError::InvalidParams("timeout_seconds must be an integer 5..=600".into())
+            })?,
+    };
+
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+
+    let report = run_checks(
+        &ctx,
+        store,
+        &SystemDockerRunner,
+        branch,
+        &command,
+        timeout_seconds,
     )
     .map_err(|e| ToolCallError::Execution(e.to_string()))?;
 

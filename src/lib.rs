@@ -7,4 +7,5 @@ pub mod fs_scaffold;
 pub mod mcp;
 pub mod orchestrator;
 pub mod output;
+pub mod workflow_ops;
 pub mod workspace;
