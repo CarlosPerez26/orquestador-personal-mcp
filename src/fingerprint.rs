@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -53,13 +55,15 @@ pub fn strip_review_lines(bytes: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Computes a deterministic SHA-256 functional fingerprint of the workspace.
+/// Computes a deterministic SHA-256 filesystem fingerprint of the workspace.
+/// Note: currently walks the filesystem directly (Git `HEAD`, staged index, and `.gitignore`
+/// integration will be added alongside the Git/checks module).
 /// - Lexicographical path order with `/` separators
 /// - Distinguishes missing vs empty (0-byte) files
-/// - Includes executable bit and symlink targets
+/// - Includes executable bit (Unix) and symlink targets
 /// - Excludes volatile directories (`.git`, `target`, `node_modules`) and `*.db*` files
 /// - Strips exact `REVIEW:` annotation lines from text files
-/// - Includes existence/hash of declared local ignored inputs without storing secrets
+/// - Includes existence/hash of declared local inputs without storing secrets
 pub fn compute_functional_fingerprint(
     ctx: &WorkspaceContext,
     declared_ignored_inputs: &[String],
@@ -81,8 +85,11 @@ pub fn compute_functional_fingerprint(
             Ok(_) => {
                 entries.insert(key, "other".to_string());
             }
-            Err(_) => {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
                 entries.insert(key, "missing".to_string());
+            }
+            Err(e) => {
+                return Err(OrchestratorError::Io(e));
             }
         }
     }
@@ -135,7 +142,7 @@ fn collect_dir_entries(
         } else if meta.is_file() {
             let raw = fs::read(&path)?;
             let functional = strip_review_lines(&raw);
-            let mode = meta.permissions().mode() & 0o111;
+            let mode = executable_mode_bits(&meta);
             entries.insert(
                 key,
                 format!(
@@ -148,6 +155,16 @@ fn collect_dir_entries(
     }
 
     Ok(())
+}
+
+#[cfg(unix)]
+fn executable_mode_bits(meta: &fs::Metadata) -> u32 {
+    meta.permissions().mode() & 0o111
+}
+
+#[cfg(not(unix))]
+fn executable_mode_bits(_meta: &fs::Metadata) -> u32 {
+    0
 }
 
 fn is_volatile_db_file(name: &str) -> bool {
@@ -211,6 +228,7 @@ mod tests {
         assert_ne!(fp_empty_file, fp_with_input);
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_traversal_protected_and_symlink_in_declared_ignored_inputs() {
         use std::os::unix::fs::symlink;
@@ -232,5 +250,16 @@ mod tests {
             compute_functional_fingerprint(&ctx, &["escape/file.txt".to_string()]).unwrap_err(),
             OrchestratorError::SymlinkRejected(_)
         ));
+    }
+
+    #[test]
+    fn propagates_non_not_found_error_for_declared_ignored_input() {
+        let base = tempdir().unwrap();
+        fs::write(base.path().join("regular_file"), "content").unwrap();
+        let ctx = WorkspaceContext::new(base.path(), &[base.path().to_path_buf()]).unwrap();
+
+        let err = compute_functional_fingerprint(&ctx, &["regular_file/child.txt".to_string()])
+            .unwrap_err();
+        assert!(matches!(err, OrchestratorError::Io(_)));
     }
 }

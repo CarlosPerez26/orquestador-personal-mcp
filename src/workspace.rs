@@ -129,6 +129,7 @@ pub fn normalize_path_str(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
 
@@ -180,6 +181,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_symlink_escape_inside_workspace() {
         let base = tempdir().unwrap();

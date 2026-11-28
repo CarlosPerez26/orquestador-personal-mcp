@@ -12,8 +12,10 @@ pub struct ScaffoldedFile {
     pub bytes: u64,
 }
 
-/// Atomically validates a batch of paths and creates strictly empty (0-byte) files.
+/// Pre-validates a batch of paths atomically and creates strictly empty (0-byte) files.
 /// Fails before writing anything if any path is invalid, protected, duplicated, or already exists.
+/// If a write error occurs mid-batch, performs best-effort rollback of newly created files and
+/// empty directories without touching pre-existing entries.
 pub fn scaffold_empty_files(
     ctx: &WorkspaceContext,
     paths: &[String],
@@ -42,11 +44,24 @@ pub fn scaffold_empty_files(
 
     let mut created = Vec::with_capacity(resolved.len());
     let mut created_paths: Vec<PathBuf> = Vec::with_capacity(resolved.len());
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
 
     for (rel, abs) in resolved {
         let create_result = (|| -> Result<(), OrchestratorError> {
             if let Some(parent) = abs.parent() {
+                let mut missing_dirs = Vec::new();
+                let mut cur = parent;
+                while cur != ctx.root() && !cur.exists() {
+                    missing_dirs.push(cur.to_path_buf());
+                    match cur.parent() {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
                 fs::create_dir_all(parent)?;
+                for dir in missing_dirs.into_iter().rev() {
+                    created_dirs.push(dir);
+                }
             }
             OpenOptions::new().write(true).create_new(true).open(&abs)?;
             Ok(())
@@ -55,6 +70,9 @@ pub fn scaffold_empty_files(
         if let Err(err) = create_result {
             for path in created_paths.iter().rev() {
                 let _ = fs::remove_file(path);
+            }
+            for dir in created_dirs.iter().rev() {
+                let _ = fs::remove_dir(dir);
             }
             return Err(err);
         }
@@ -139,14 +157,15 @@ mod tests {
         let err = scaffold_empty_files(
             &ctx,
             &[
-                "created_first.rs".to_string(),
+                "nested/dir/created_first.rs".to_string(),
                 "blocker_file/child.rs".to_string(),
             ],
         )
         .unwrap_err();
 
         assert!(matches!(err, OrchestratorError::Io(_)));
-        assert!(!base.path().join("created_first.rs").exists());
+        assert!(!base.path().join("nested/dir/created_first.rs").exists());
+        assert!(!base.path().join("nested").exists());
         assert_eq!(fs::read_to_string(&blocker).unwrap(), "keep me");
     }
 }
