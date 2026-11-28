@@ -114,9 +114,9 @@ SQLite conserva un **historial completo de eventos *append-only* sin almacenar c
 ## Estado de Implementación (Alcanzado vs. Pendiente)
 
 ### Alcanzado en el núcleo actual
-- **`src/workspace.rs`:** validación de `--allowed-root`, `workspace_id` determinista y rechazo de *traversal*, rutas protegidas (`.git/`, `.env*`) y *symlinks* existentes mediante `symlink_metadata()` (con excepción acotada para calcular hash de entradas declaradas como `.env.local` sin leer ni exponer su contenido en herramientas de edición).
+- **`src/workspace.rs`:** validación de `--allowed-root`, `workspace_id` determinista y rechazo de *traversal*, rutas protegidas (`.git/`, `.env*`) y *symlinks* existentes mediante `symlink_metadata()` (con excepción acotada para entradas declaradas como `.env.local`: lee internamente sus bytes para calcular SHA-256, registra existencia y hash en la huella, y no devuelve ni persiste su contenido; los errores de `symlink_metadata()` en componentes intermedios quedan pendientes de propagación explícita en una pasada futura).
 - **`src/fs_scaffold.rs`:** creación de archivos vacíos (0 bytes) en lote con prevalidación atómica y rollback *best-effort* de archivos y directorios nuevos creados.
-- **`src/fingerprint.rs`:** huella determinista del filesystem actual (excluyendo líneas `REVIEW:` y artefactos volátiles) con propagación de errores de E/S distintos de `NotFound`.
+- **`src/fingerprint.rs`:** huella determinista del filesystem actual (excluyendo líneas `REVIEW:` y artefactos volátiles) con propagación de errores de E/S distintos de `NotFound` en `declared_ignored_inputs` (al recorrer el filesystem directamente, aún no filtra por `.gitignore`, por lo que `.env.local` también entra en el recorrido general hasta integrar Git).
 - **`src/db.rs`:** persistencia *append-only* de eventos en SQLite (`WAL`).
 
 ### Pendiente (próximos incrementos)
