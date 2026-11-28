@@ -59,7 +59,7 @@ Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo as
 
 ### 6. Distribución Standalone
 - El servidor se compila como binario nativo único con SQLite embebido.
-- El paquete comprimido contiene **únicamente** el binario y un archivo `.md` de arranque; un agente externo lee ese `.md` para generar la carpeta `.agents/` completa (configuración MCP local, reglas y `hooks.json`) y, tras recargar el servidor, queda gobernado por el MCP y sus hooks.
+- El paquete comprimido contiene **únicamente** el binario y un archivo `.md` de arranque; un agente externo lee ese `.md` para configurar el servidor MCP localmente (generando `.agents/` con reglas y `hooks.json` en Antigravity CLI, o conectando el servidor en Cursor y OpenCode con reglas y permisos configurados por separado).
 
 ---
 

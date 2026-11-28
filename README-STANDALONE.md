@@ -1,6 +1,6 @@
 # orquestador-personal-mcp — Arranque Standalone
 
-Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete contiene únicamente el binario `orquestador-personal-mcp` y este archivo `README.md` para que un agente externo configure localmente `.agents/` antes de quedar gobernado por el servidor MCP y sus hooks.
+Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete contiene únicamente el binario `orquestador-personal-mcp` y este archivo `README.md` para que un agente externo configure el servidor MCP localmente (generando `.agents/` con reglas y `hooks.json` en Antigravity CLI, o conectando el servidor en Cursor y OpenCode con sus propias reglas y permisos).
 
 ---
 
