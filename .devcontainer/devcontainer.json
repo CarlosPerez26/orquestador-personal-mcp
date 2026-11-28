@@ -1,0 +1,11 @@
+{
+  "name": "dev-orquestador-personal-mcp",
+  "image": "devcontainer-orquestador-personal-mcp:latest",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "workspaceFolder": "/workspace",
+  "mounts": [
+    "source=${localEnv:HOME}/.cache/devcontainer-cargo-registry,target=/usr/local/cargo/registry,type=bind"
+  ]
+}
