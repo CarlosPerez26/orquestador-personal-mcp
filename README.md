@@ -9,16 +9,16 @@ Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo as
 ## Contrato del Proyecto (v0)
 
 ### 1. Frontera de Capacidades de la Sesión (MCP + Hooks)
-> **Principio:** El agente gobernado por el orquestador no tiene capacidad de escribir ni editar contenido del proyecto en el host. El consumidor conserva la libertad de decidir quién escribe el código y mediante qué herramienta o sesión.
+> **Principio:** El agente gobernado por el orquestador no puede escribir ni editar contenido funcional del proyecto en el host. Sus únicas operaciones de escritura autorizadas son crear archivos vacíos mediante `fs_scaffold` e insertar anotaciones `REVIEW:` mediante `fs_comment_review`. El consumidor conserva la libertad de decidir quién escribe el código y mediante qué herramienta o sesión.
 
 - **Separación explícita de responsabilidades:**
   - Crear archivos vacíos -> **MCP** (`fs_scaffold`).
+  - Insertar anotaciones `REVIEW:` inmutables -> **MCP** (`fs_comment_review`).
   - Explicar qué debe implementarse y por qué -> **Agente**.
-  - Escribir o modificar código -> **Fuera de las capacidades del MCP**.
-  - Decidir quién escribe el código -> **Consumidor** (él mismo u otra sesión/herramienta).
+  - Escribir, modificar código y retirar anotaciones `REVIEW:` al corregir -> **Fuera de las capacidades del MCP** (decidido por el consumidor).
   - Revisar y verificar cambios -> **Agente + MCP**.
 - **Creación exclusiva de archivos vacíos (`fs_scaffold`):** crea archivos estrictamente vacíos (0 bytes, aceptando lotes `paths`, sin sobrescribir existentes y bloqueando rutas protegidas como `.git/` o `.env`).
-- **Anotación de correcciones vinculada a evidencia (`fs_comment_review`):** cuando el agente revisa cambios y detecta discrepancias, puede insertar únicamente comentarios con etiqueta `REVIEW:` en las líneas señaladas (aceptando lotes `comments` aplicados de abajo hacia arriba). Cada observación exige respaldo verificable en su contrato (`evidence_type`: `test | documentation | static_analysis | contract`, `evidence_ref` y `reason` indicando qué falla respecto al requisito acordado y qué corregir). El servidor fuerza el prefijo de comentario según la extensión, rechaza fragmentos de código dentro del comentario, impide saltos de línea y no modifica ni elimina líneas existentes.
+- **Anotación de correcciones vinculada a evidencia (`fs_comment_review`):** cuando el agente revisa cambios y detecta discrepancias, puede insertar únicamente comentarios con etiqueta `REVIEW:` en las líneas señaladas (aceptando lotes `comments` aplicados de abajo hacia arriba). Cada observación exige respaldo verificable en su contrato (`evidence_type`: `test | documentation | static_analysis | contract`, `evidence_ref` y `reason` indicando qué falla respecto al requisito acordado y qué corregir). El servidor fuerza el prefijo de comentario según la extensión, rechaza fragmentos de código dentro del comentario, impide saltos de línea y no modifica ni elimina líneas existentes. Las anotaciones son **inmutables para el agente**: únicamente el consumidor (o quien él designe fuera de la sesión gobernada) las retira al aplicar la corrección.
 - **Lectura y borrado mediante el cliente:** el agente utiliza las herramientas nativas de su cliente para leer archivos y eliminar archivos obsoletos.
 - **Alcance de `.agents/hooks.json`:** los hooks bloquean las herramientas nativas de escritura y edición de contenido (y comandos de shell que escriban o editen archivos en el host), permitiendo la lectura y el borrado nativos junto con las herramientas de `orquestador-personal-mcp`. Esta barrera delimita únicamente la sesión gobernada por el MCP, no una política global del sistema operativo.
 
