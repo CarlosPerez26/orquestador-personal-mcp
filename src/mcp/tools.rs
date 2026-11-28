@@ -4,6 +4,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::db::EventStore;
+use crate::docker_ops::{
+    check_clean, inspect_project, resolve_docker_workspace, run_ephemeral, DockerRunRequest,
+    SystemDockerRunner,
+};
 use crate::fs_comment_review::{insert_review_comments, EvidenceType, ReviewCommentInput};
 use crate::fs_scaffold::scaffold_empty_files;
 use crate::orchestrator::{check_changes, create_checkpoint, project_status, ExpectedFileInput};
@@ -163,6 +167,57 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "docker_inspect_project",
+            description: "Inspecciona .devcontainer/ del proyecto, valida colisiones en .Mounts y puertos en docker ps, o reporta manifiestos raíz si no existe .devcontainer.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": {
+                        "type": "string",
+                        "minLength": 1
+                    }
+                },
+                "required": ["workspace_path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "docker_run_ephemeral",
+            description: "Ejecuta un comando dentro de un contenedor efímero (--rm) usando exclusivamente la imagen del .devcontainer del proyecto.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": { "type": "string", "minLength": 1 },
+                    "command": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "minItems": 1
+                    },
+                    "build_if_missing": { "type": "boolean" },
+                    "publish_ports": { "type": "boolean" },
+                    "use_running_session": { "type": "boolean" },
+                    "timeout_seconds": { "type": "integer", "minimum": 5, "maximum": 600 }
+                },
+                "required": ["workspace_path", "command"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "docker_check_clean",
+            description: "Verifica en docker ps -a y puertos declarados que no queden contenedores huérfanos ni colisiones activas.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": {
+                        "type": "string",
+                        "minLength": 1
+                    }
+                },
+                "required": ["workspace_path"],
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -184,6 +239,9 @@ pub fn call_tool(
             call_orchestrator_check_changes(args, allowed_roots, store, branch)
         }
         "orchestrator_status" => call_orchestrator_status(args, allowed_roots, store, branch),
+        "docker_inspect_project" => call_docker_inspect_project(args, allowed_roots),
+        "docker_run_ephemeral" => call_docker_run_ephemeral(args, allowed_roots),
+        "docker_check_clean" => call_docker_check_clean(args, allowed_roots),
         _ => Err(ToolCallError::InvalidParams(format!(
             "unknown tool: {name}"
         ))),
@@ -413,6 +471,113 @@ fn call_orchestrator_status(
         project_status(&ctx, store, branch).map_err(|e| ToolCallError::Execution(e.to_string()))?;
 
     serde_json::to_value(status).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_docker_inspect_project(
+    args: &Value,
+    allowed_roots: &[PathBuf],
+) -> Result<Value, ToolCallError> {
+    let workspace_path = parse_workspace_only_arg(args)?;
+    let ctx = resolve_docker_workspace(workspace_path, allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let report = inspect_project(&ctx, &SystemDockerRunner)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    serde_json::to_value(report).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_docker_check_clean(
+    args: &Value,
+    allowed_roots: &[PathBuf],
+) -> Result<Value, ToolCallError> {
+    let workspace_path = parse_workspace_only_arg(args)?;
+    let ctx = resolve_docker_workspace(workspace_path, allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let report = check_clean(&ctx, &SystemDockerRunner)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    serde_json::to_value(report).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_docker_run_ephemeral(
+    args: &Value,
+    allowed_roots: &[PathBuf],
+) -> Result<Value, ToolCallError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolCallError::InvalidParams("arguments must be a JSON object".into()))?;
+
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "workspace_path"
+                | "command"
+                | "build_if_missing"
+                | "publish_ports"
+                | "use_running_session"
+                | "timeout_seconds"
+        ) {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument: {key}"
+            )));
+        }
+    }
+
+    let workspace_path = require_non_empty_str(obj.get("workspace_path"), "workspace_path")?;
+    let cmd_arr = obj
+        .get("command")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| {
+            ToolCallError::InvalidParams("command must be a non-empty array of strings".into())
+        })?;
+
+    let mut command = Vec::with_capacity(cmd_arr.len());
+    for item in cmd_arr {
+        let s = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+            ToolCallError::InvalidParams("each command item must be a non-empty string".into())
+        })?;
+        command.push(s.to_string());
+    }
+
+    let build_if_missing = optional_bool(obj.get("build_if_missing"), "build_if_missing", false)?;
+    let publish_ports = optional_bool(obj.get("publish_ports"), "publish_ports", false)?;
+    let use_running_session =
+        optional_bool(obj.get("use_running_session"), "use_running_session", false)?;
+    let timeout_seconds = match obj.get("timeout_seconds") {
+        None => 120,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (5..=600).contains(n))
+            .ok_or_else(|| {
+                ToolCallError::InvalidParams("timeout_seconds must be an integer 5..=600".into())
+            })?,
+    };
+
+    let ctx = resolve_docker_workspace(workspace_path, allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+
+    let report = run_ephemeral(
+        &ctx,
+        &SystemDockerRunner,
+        &DockerRunRequest {
+            command,
+            build_if_missing,
+            publish_ports,
+            use_running_session,
+            timeout_seconds,
+        },
+    )
+    .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+
+    serde_json::to_value(report).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn optional_bool(val: Option<&Value>, field: &str, default: bool) -> Result<bool, ToolCallError> {
+    match val {
+        None => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| ToolCallError::InvalidParams(format!("{field} must be a boolean"))),
+    }
 }
 
 fn parse_workspace_only_arg(args: &Value) -> Result<&str, ToolCallError> {
