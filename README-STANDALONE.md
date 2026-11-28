@@ -8,7 +8,9 @@ Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete conti
 
 1. **Configuración estrictamente local:** prohibido registrar el servidor de forma global (`agy mcp add`, `~/.gemini/config/mcp_config.json`, etc.). Todos los archivos deben crearse dentro del directorio raíz del proyecto consumidor.
 2. **Rutas absolutas:** obtén la ruta real del proyecto (`pwd`) y úsala en `command`, `--allowed-root` y `--db`.
-3. **Crea la carpeta `.agents/` completa** siguiendo los pasos 1, 2 y 3, y luego pide al usuario recargar `/mcp` para que el servidor y sus hooks tomen el control.
+3. **Aplica la configuración según el cliente:**
+   - **Antigravity CLI (`agy`):** crea `.agents/plugins/orquestador-personal-mcp/`, `.agents/rules/orquestador-personal-mcp.md` y `.agents/hooks.json` (pasos 1, 2 y 3), y pide al usuario recargar `/mcp` para que el servidor y sus hooks tomen el control.
+   - **Cursor IDE y OpenCode:** configura la conexión MCP local (paso 1) y configura por separado las reglas y permisos equivalentes del propio cliente (`.agents/rules/` y `.agents/hooks.json` no se cargan automáticamente en esos clientes).
 
 ---
 
