@@ -1,8 +1,8 @@
 # orquestador-personal-mcp
 
-Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo asistido por IA, pensado como guía práctica para programadores novatos: **el agente gobernado por el orquestador no tiene capacidad de escribir ni editar contenido del proyecto en el host**. Únicamente crea archivos en blanco mediante *scaffolding*, explica qué implementar y por qué, anota correcciones `REVIEW:` respaldadas por evidencia verificable y ejecuta validaciones en contenedores Docker `--rm` y Git, dejando al consumidor la libertad de decidir quién escribe el código y con qué herramienta.
+Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo asistido por IA, pensado como guía práctica para programadores novatos: **el agente gobernado por el orquestador no puede escribir ni editar contenido funcional del proyecto en el host**. Únicamente crea archivos en blanco mediante *scaffolding*, inserta anotaciones `REVIEW:` vinculadas a evidencia verificable, explica qué implementar y por qué, y ejecuta validaciones en contenedores Docker `--rm` y Git, dejando al consumidor la libertad de decidir quién escribe el código y con qué herramienta.
 
-> **Estado:** Contrato v0 y catálogo de 16 herramientas definidos (pendiente definir dónde residen los `checks` autorizados: `.toml` o SQLite).
+> **Estado:** Contrato v0, catálogo de 16 herramientas y modelo de eventos SQLite *append-only* definidos (sin archivo `.toml` en v0).
 
 ---
 
@@ -18,7 +18,11 @@ Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo as
   - Escribir, modificar código y retirar anotaciones `REVIEW:` al corregir -> **Fuera de las capacidades del MCP** (decidido por el consumidor).
   - Revisar y verificar cambios -> **Agente + MCP**.
 - **Creación exclusiva de archivos vacíos (`fs_scaffold`):** crea archivos estrictamente vacíos (0 bytes, aceptando lotes `paths`, sin sobrescribir existentes y bloqueando rutas protegidas como `.git/` o `.env`).
-- **Anotación de correcciones vinculada a evidencia (`fs_comment_review`):** cuando el agente revisa cambios y detecta discrepancias, puede insertar únicamente comentarios con etiqueta `REVIEW:` en las líneas señaladas (aceptando lotes `comments` aplicados de abajo hacia arriba). Cada observación exige respaldo verificable en su contrato (`evidence_type`: `test | documentation | static_analysis | contract`, `evidence_ref` y `reason` indicando qué falla respecto al requisito acordado y qué corregir). El servidor valida `evidence_ref` antes de escribir: para `test` y `static_analysis` comprueba en SQLite que exista una ejecución real en `workflow_runs` para ese `workspace_id` y estado examinado; para `documentation` exige fuente y versión/sección identificable; y para `contract` exige referencia a un requisito o intención registrada. Además, fuerza el prefijo de comentario según la extensión, rechaza fragmentos de código dentro del comentario, impide saltos de línea y no modifica ni elimina líneas existentes. Las anotaciones son **inmutables para el agente**: únicamente el consumidor (o quien él designe fuera de la sesión gobernada) las retira al aplicar la corrección.
+- **Anotación de correcciones vinculada a evidencia (`fs_comment_review`):** cuando el agente revisa cambios y detecta discrepancias, puede insertar únicamente comentarios con etiqueta `REVIEW:` en las líneas señaladas (aceptando lotes `comments` aplicados de abajo hacia arriba e impidiendo duplicar una anotación ya presente en la misma ubicación). Cada observación exige respaldo verificable en su contrato (`evidence_type`: `test | documentation | static_analysis | contract`, `evidence_ref` y `reason` indicando qué falla respecto al requisito acordado y qué corregir):
+  - Para `test` y `static_analysis`, el servidor comprueba en SQLite que exista una ejecución real en `workflow_runs` para ese `workspace_id` y estado funcional examinado.
+  - Para `documentation`, exige fuente, versión y sección identificable (validando su formato e identificabilidad; la interpretación semántica sigue siendo responsabilidad del agente y del consumidor).
+  - Para `contract`, exige referencia a un requisito o intención registrada.
+  - El servidor fuerza el prefijo de comentario según la extensión, rechaza fragmentos de código dentro del comentario, impide saltos de línea y no modifica ni elimina líneas existentes. Las anotaciones son **inmutables para el agente**: únicamente el consumidor (o quien él designe fuera de la sesión gobernada) las retira al corregir; cuando el servidor detecta su retiro en una revisión posterior, registra un evento `REVIEW_RESOLVED` en SQLite.
 - **Lectura y borrado mediante el cliente:** el agente utiliza las herramientas nativas de su cliente para leer archivos y eliminar archivos obsoletos.
 - **Alcance real de `.agents/hooks.json` (restricción de cliente y agente, no de SO):** los hooks bloquean las herramientas nativas de escritura y edición conocidas del cliente (y filtros de escritura directa en shell), permitiendo la lectura y el borrado nativos junto con las herramientas de `orquestador-personal-mcp`. Se asume explícitamente que esta barrera delimita **las capacidades de la sesión gobernada** para que el agente conozca sus límites; no constituye un aislamiento de sistema operativo ni impide que procesos externos o invocaciones arbitrarias de bash evadan un filtro.
 
@@ -37,17 +41,21 @@ Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo as
 ### 4. Git Lineal bajo Confirmación del Consumidor
 - **Base estable y ramas desacopladas:** `main` conserva el núcleo estable; las ramas nuevas trabajan de forma desacoplada y se sincronizan con `git rebase main` + `git merge --ff-only`.
 - **Árbol limpio y staging explícito:** se bloquean cambios de rama, `rebase` o `merge` con cambios sin commitear; `git_commit` exige lista explícita de archivos (prohibido `git add .` o `-A`), inspecciona el *staged diff* para bloquear secretos o `.env`, y **nunca ejecuta `git push`**.
-- **Control sobre cada commit y comando:** tras revisar los cambios y dar retroalimentación, el agente consulta si el consumidor está listo para commitear. Ningún `git_commit`, `git_branch_new` o comando sujeto a aprobación (incluido `git init -b main` por bash nativo) se ejecuta sin confirmación explícita, y al solicitarla el agente debe mostrar el **comando exacto de terminal** que ejecutará.
-- **Contexto estructural (`git_dep_graph`):** compara cambios entre dos referencias (o contra `WORKTREE`) listando primero los archivos padre afectados con los modificados que los impactan, y aparte los archivos modificados independientes.
+- **Control sobre cada operación Git y comando:** tras revisar los cambios y dar retroalimentación, el agente consulta si el consumidor está listo para integrar o commitear. Ningún `git_commit`, `git_branch_new`, `git_rebase_main`, `git_merge_ff` o comando sujeto a aprobación (incluido `git init -b main` por bash nativo) se ejecuta sin confirmación explícita; al solicitarla, el agente muestra el **comando exacto** y la aprobación queda vinculada al estado del repositorio (`HEAD`/árbol) sobre el que se pidió.
+- **Contexto estructural (`git_dep_graph`):** compara dos referencias especificadas (`base_ref` y `target_ref` o `WORKTREE`) combinando el diff de Git con análisis estático heurístico por lenguaje (imports/módulos), listando archivos padre afectados con los modificados que los impactan, archivos modificados independientes y reportando explícitamente qué relaciones no pudo determinar.
 
-### 5. Guía Pedagógica de Pruebas, Evidencia y Huella de Workspace
+### 5. Guía Pedagógica de Pruebas, Política de Checks y Huellas
 - **Pruebas primero como guía (no obligación universal):** por defecto, el agente recomienda y explica los tests antes de implementar nueva lógica, detallando:
   1. Qué condición verifica el test.
   2. Por qué se espera ese resultado.
   3. Qué caso límite contempla.
   4. Qué comportamiento queda fuera de esa prueba.
-- **Flexibilidad basada en evidencia pertinente:** cuando un cambio no amerita un test nuevo (configuración, dependencias, documentación o hallazgos de análisis estático), se permite avanzar exigiendo que toda revisión o cierre esté respaldado por evidencia pertinente (`test`, `documentation`, `static_analysis` o `contract`).
-- **Clasificación de fallos y definición formal de huella (`fingerprint`):** `workflow_run_checks` corre en `--rm` y distingue el tipo de resultado (`PASS`, `TEST_FAILURE`, `BUILD_FAILURE`, `INFRASTRUCTURE_FAILURE`, `TIMEOUT`, `UNKNOWN`) para no confundir errores de entorno con funcionalidad pendiente. La huella es un hash SHA-256 determinista calculado sobre `HEAD`, cambios *staged*, *unstaged* y archivos *untracked* no ignorados por Git (excluyendo artefactos volátiles como `/target`, `node_modules/`, `*.db*` y cachés de compilación); si `fingerprint_before != fingerprint_after` o la huella actual cambia respecto a `current_fingerprint`, la evidencia queda automáticamente invalidada.
+- **Flexibilidad basada en evidencia pertinente:** cuando un cambio no amerita un test nuevo (configuración, dependencias, documentación o análisis estático), se permite avanzar exigiendo que toda revisión o cierre esté respaldado por evidencia pertinente (`test`, `documentation`, `static_analysis` o `contract`).
+- **Política de `workflow_run_checks`:** ejecuta comandos y argumentos exactos autorizados por ecosistema en listas blancas integradas (sin argumentos libres ni archivo `.toml` en v0). Se aclara explícitamente que esta lista blanca restringe lo que el agente puede solicitar, pero no constituye un *sandbox* contra scripts o código malicioso dentro del propio proyecto. Distingue `result_kind` (`PASS`, `TEST_FAILURE`, `BUILD_FAILURE`, `INFRASTRUCTURE_FAILURE`, `TIMEOUT`, `UNKNOWN`).
+- **Separación de huellas (física vs. funcional):**
+  - **Huella física por archivo:** hash SHA-256 completo usado por `orchestrator_checkpoint` y `orchestrator_check_changes` para detectar cualquier cambio en disco (incluido el retiro de anotaciones `REVIEW:`).
+  - **Huella funcional del workspace (`functional_fingerprint`):** hash SHA-256 determinista usado por `workflow_run_checks` y validación de evidencia. Se serializa con rutas ordenadas lexicográficamente, separadores `/`, permisos ejecutables/symlinks y distinción explícita entre archivo inexistente y archivo vacío (0 bytes), sobre `HEAD`, *staged*, *unstaged* y *untracked* relevantes (incluyendo existencia/hash de entradas locales ignoradas declaradas como `.env.local` sin almacenar su contenido, y excluyendo líneas con el prefijo exacto de anotación `REVIEW:` y artefactos volátiles de build). Así, insertar o retirar `REVIEW:` no invalida pruebas previas sobre el código funcional, mientras que cualquier cambio real sí las invalida si `fingerprint_before != fingerprint_after` o difiere del estado actual.
+- **Frontera entre evidencia técnica y juicio semántico:** el sistema demuestra qué se ejecutó, qué cambió y qué evidencia se registró; no demuestra automáticamente que el agente comprendió el problema ni que la solución sea semánticamente correcta.
 
 ### 6. Distribución Standalone
 - El servidor se compila como binario nativo único con SQLite embebido.
@@ -55,25 +63,28 @@ Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo as
 
 ---
 
-## Ciclo de Orquestación por Checkpoints y Memoria SQLite
+## Modelo de Eventos SQLite (*Append-Only*) y Checkpoints
 
-En lugar de imponer un orden rígido de fases, la memoria liviana en SQLite (sin almacenar código fuente) gira alrededor del traspaso de turno entre la sesión gobernada y el consumidor:
+SQLite conserva un **historial completo de eventos *append-only* sin almacenar código fuente** (auditoría lógica a nivel de aplicación; la resistencia criptográfica a manipulación directa del `.db` queda fuera de v0). Los registros históricos nunca se sobrescriben ni actualizan; `orchestrator_status` devuelve una proyección del estado vigente construida a partir de los eventos:
 
-1. **Inspección inicial (proyecto nuevo o avanzado):**
-   - El agente ejecuta `docker_inspect_project`, `git_status` (con resumen del último commit por cada rama local) y `orchestrator_status`, además de leer `README.md` de forma nativa.
-   - Si no existe Git, propone inicializarlo mostrando `git init -b main` para ejecutarlo por bash nativo tras confirmación.
-2. **Plan, *scaffolding* y cierre de turno (`orchestrator_checkpoint`):**
-   - Tras acordar el plan, el agente crea los archivos vacíos con `fs_scaffold`.
-   - Justo antes de decir *"indícame cuando realices los cambios"*, `orchestrator_checkpoint` guarda en SQLite la intención del hito, qué se espera en cada archivo y el **hash SHA-256** exacto de esos archivos (y huella del workspace) en ese instante.
-3. **Regreso con cambios (`orchestrator_check_changes`):**
-   - Cuando el consumidor avisa que realizó cambios, `orchestrator_check_changes` compara el estado actual en disco contra el último checkpoint y devuelve:
-     - `modified_expected`: archivos asignados que fueron modificados.
-     - `untouched_expected`: archivos asignados que siguen sin cambios o vacíos.
-     - `unexpected_modified`: archivos existentes fuera del plan que también cambiaron.
-     - `untracked_created`: archivos nuevos creados fuera del plan.
-4. **Revisión con evidencia, verificación y ajuste de alcance:**
-   - El agente lee lo modificado, ejecuta `workflow_run_checks` en `--rm` cuando corresponda, deja anotaciones `REVIEW:` vinculadas a evidencia con `fs_comment_review` si detecta discrepancias y verifica ausencia de residuos con `docker_check_clean`.
-   - Si hubo `unexpected_modified` o `untracked_created`, pregunta la intención del consumidor para rectificar el plan en SQLite; si todo está validado, consulta si desea commitear mostrando el comando exacto.
+| Evento | Información que conserva |
+| :--- | :--- |
+| `CHECKPOINT_CREATED` | Intención del hito, archivos esperados y su hash físico SHA-256 inicial. |
+| `CHANGES_DETECTED` | Clasificación de diferencias respecto al último checkpoint. |
+| `REVIEW_ADDED` | Archivo, línea, `evidence_type`, `evidence_ref`, `reason` y huella funcional. |
+| `REVIEW_RESOLVED` | Referencia al evento `REVIEW_ADDED` cuya anotación fue retirada tras corregir. |
+| `CHECKS_EXECUTED` | Comando autorizado, `result_kind`, `fingerprint_before`/`after` y metadatos de salida. |
+| `SCOPE_ACCEPTED` | Cambios fuera del plan aceptados explícitamente por el consumidor. |
+| `COMMIT_CREATED` | Rama, hash del commit resultante y archivos incluidos. |
+
+### Flujo de trabajo sobre eventos
+1. **Inspección inicial:** `docker_inspect_project`, `git_status` (con último commit por rama local), `orchestrator_status` y lectura nativa de `README.md`. Si falta Git, propone `git init -b main` por bash nativo tras confirmación.
+2. **Plan, *scaffolding* y traspaso (`orchestrator_checkpoint`):** crea archivos vacíos con `fs_scaffold` y emite `CHECKPOINT_CREATED` al ceder el turno.
+3. **Regreso con cambios (`orchestrator_check_changes`):** compara disco contra el último checkpoint y emite `CHANGES_DETECTED` clasificando:
+   - `modified_expected`, `untouched_expected`, `deleted_expected`
+   - `renamed_expected`, `renamed_unexpected` (marcados con `rename_inferred: true` al ser inferencia heurística)
+   - `unexpected_modified`, `deleted_unexpected`, `untracked_created`
+4. **Revisión, resolución y cierre:** el agente lee lo modificado, corre `workflow_run_checks` (`CHECKS_EXECUTED`), registra `REVIEW_ADDED` si hay discrepancias (o `REVIEW_RESOLVED` cuando detecta que una anotación previa fue retirada) y valida limpieza con `docker_check_clean`. Todo cambio inesperado o renombrado requiere decisión del consumidor (`SCOPE_ACCEPTED`) antes de ajustar la intención; al cerrar, pide confirmación explícita con comando exacto para `git_commit` (`COMMIT_CREATED`).
 
 ---
 
@@ -82,23 +93,25 @@ En lugar de imponer un orden rígido de fases, la memoria liviana en SQLite (sin
 | Categoría | Herramienta | Nivel | Propósito |
 | :--- | :--- | :--- | :--- |
 | Archivos | `fs_scaffold` | L2 | Crea archivos vacíos (0 bytes) en lote (`paths`) dentro del workspace autorizado. |
-| Archivos | `fs_comment_review` | L2 | Inserta en lote comentarios `REVIEW:` vinculados a evidencia (`evidence_type`, `evidence_ref`, `reason`), sin código ni saltos de línea, de abajo hacia arriba. |
+| Archivos | `fs_comment_review` | L2 | Inserta en lote comentarios `REVIEW:` sin duplicados ni código, validando `evidence_ref` en servidor. |
 | Docker | `docker_inspect_project` | L0 | Inspecciona `.devcontainer/`, `.Mounts` y puertos en `docker ps`. |
 | Docker | `docker_run_ephemeral` | L1/L2 | Ejecuta comandos aislados en `--rm` usando la imagen del proyecto (`build_if_missing` opcional). |
 | Docker | `docker_check_clean` | L0 | Verifica ausencia de contenedores `dev-<proyecto>` huérfanos y colisiones de puertos. |
 | Git | `git_status` | L0 | Rama activa, árbol de trabajo y resumen del último commit por cada rama local. |
 | Git | `git_diff` | L0 | Diff acotado (`max_lines`) para `unstaged`, `staged` o rango entre referencias. |
-| Git | `git_dep_graph` | L0 | Mapa causal de archivos padre afectados, dependientes e independientes. |
-| Git | `git_branch_new` | L2 | Crea rama desacoplada con árbol limpio (bajo confirmación explícita). |
-| Git | `git_commit` | L2 | Staging explícito, bloqueo de secretos y commit convencional (bajo confirmación explícita). |
-| Git | `git_rebase_main` | L2 | Sincroniza la rama actual sobre `main` con árbol limpio. |
-| Git | `git_merge_ff` | L2 | Integra rama desacoplada en `main` con `--ff-only` y borrado seguro opcional. |
-| Orquestación | `orchestrator_status` | L0 | Consulta intención, último checkpoint y estado vigente de pruebas en SQLite. |
-| Orquestación | `orchestrator_checkpoint` | L2 | Congela intención, archivos esperados y hashes SHA-256 al ceder el turno. |
-| Orquestación | `orchestrator_check_changes` | L0 | Compara disco contra el último checkpoint (`expected`, `untouched`, `unexpected`, `untracked`). |
-| Verificación | `workflow_run_checks` | L1/L2 | Ejecuta pruebas/linters en `--rm`, trunca salidas y registra `fingerprint` y `result_kind`. |
+| Git | `git_dep_graph` | L0 | Análisis heurístico por lenguaje entre `base_ref` y `target_ref`/`WORKTREE` (incluyendo indeterminados). |
+| Git | `git_branch_new` | L2 | Crea rama desacoplada con árbol limpio (bajo confirmación explícita vinculada al estado). |
+| Git | `git_commit` | L2 | Staging explícito, bloqueo de secretos y commit convencional (bajo confirmación explícita vinculada al estado). |
+| Git | `git_rebase_main` | L2 | Sincroniza la rama actual sobre `main` con árbol limpio (bajo confirmación explícita). |
+| Git | `git_merge_ff` | L2 | Integra rama desacoplada en `main` con `--ff-only` y borrado seguro opcional (bajo confirmación explícita). |
+| Orquestación | `orchestrator_status` | L0 | Proyecta intención vigente, último checkpoint, revisiones abiertas y estado de checks desde SQLite. |
+| Orquestación | `orchestrator_checkpoint` | L2 | Emite `CHECKPOINT_CREATED` con intención, archivos esperados y hashes físicos SHA-256. |
+| Orquestación | `orchestrator_check_changes` | L0 | Compara disco vs. último checkpoint (`modified`, `untouched`, `deleted`, `renamed_*`, `unexpected`, `untracked`). |
+| Verificación | `workflow_run_checks` | L1/L2 | Ejecuta comandos/argumentos exactos autorizados por ecosistema en `--rm` y registra `functional_fingerprint`. |
 
 ---
 
-## Pendiente de Diseño
-- **Configuración de `checks` autorizados (`.toml` vs. SQLite):** definir dónde se declara la lista de comandos de prueba y *quality gates* permitidos para `workflow_run_checks` en cada proyecto consumidor.
+## Alcance Diferido (Futuras Versiones)
+- **Endurecimiento estricto de Docker:** restricciones de red por defecto, límites de recursos, montajes `:ro` y políticas avanzadas de seguridad sobre contenedores.
+- **Archivo declarativo `.toml`:** omitido en v0; `workflow_run_checks` opera con listas blancas de comandos exactos por ecosistema integradas en el servidor.
+- **Resistencia criptográfica a manipulación en SQLite:** encadenamiento de hashes entre eventos y controles de acceso al archivo `.db`.
