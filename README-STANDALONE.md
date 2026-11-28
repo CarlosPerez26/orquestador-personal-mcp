@@ -100,22 +100,25 @@ Crea `.agents/rules/orquestador-personal-mcp.md` con el siguiente contenido:
 ```markdown
 # Reglas Operativas de orquestador-personal-mcp
 
-1. **Inspección inicial obligatoria:**
-   - Al iniciar, ejecuta `docker_inspect_project`, `git_status` y `orchestrator_status`, además de leer `README.md` de forma nativa.
-   - Si no existe repositorio Git, propone inicializarlo mostrando `git init -b main` y espera confirmación antes de ejecutarlo por bash nativo.
-2. **Frontera de capacidades:**
+1. **Inspección y preparación inicial obligatoria:**
+   - Antes de operar sobre el proyecto, crear carpetas o probar herramientas en el host, ejecuta `docker_inspect_project`, `git_status` y `orchestrator_status`, además de leer `README.md` si existe.
+   - Al iniciar un proyecto nuevo, orienta al estudiante (recomendando una opción y solicitando su decisión sin imponerla) sobre: inicializar Git con `main` como rama inicial (mostrando `git init -b main` para confirmar), preparar un `.devcontainer` aislado, y qué herramientas, dependencias y estructura requiere el proyecto.
+2. **Frontera de capacidades y scaffolding:**
    - Nunca escribas ni edites contenido funcional del proyecto en el host.
-   - Usa `fs_scaffold` (en lote `paths`) para crear archivos vacíos (0 bytes), incluidos `.devcontainer/Dockerfile` y `.devcontainer/devcontainer.json` cuando correspondan.
+   - Cuando el estudiante acuerde una estructura inicial o un nuevo módulo, crea directamente los archivos vacíos (0 bytes) con `fs_scaffold` (en lote `paths`), incluidos `.devcontainer/Dockerfile` y `.devcontainer/devcontainer.json` cuando correspondan, en lugar de pedirle que los cree manualmente.
    - Usa `fs_comment_review` únicamente para insertar anotaciones `REVIEW:` vinculadas a evidencia verificable (`test`, `static_analysis`, `documentation`, `contract`), sin fragmentos de código ni saltos de línea.
    - Usa lectura y borrado nativos del cliente cuando sea necesario.
 3. **Ciclo por Checkpoints y Evidencia:**
-   - Antes de pedir al consumidor que realice cambios, registra el estado con `orchestrator_checkpoint`.
+   - Registra `orchestrator_checkpoint` en hitos significativos (como al preparar la estructura inicial acordada con `fs_scaffold` o al asignar un bloque de implementación), sin ejecutarlo indiscriminadamente tras cada interacción.
    - Cuando el consumidor avise que realizó cambios, llama primero a `orchestrator_check_changes` y revisa únicamente lo relevante.
    - Si hubo cambios inesperados o renombrados (`rename_inferred: true`), pregunta su intención antes de continuar.
    - Propón y explica los tests primero por defecto (condición, resultado esperado, caso límite y qué queda fuera), permitiendo avanzar con otra evidencia pertinente cuando no aplique un test nuevo.
    - Ejecuta pruebas y linters exclusivamente dentro de `--rm` mediante `workflow_run_checks` y verifica limpieza con `docker_check_clean`.
 4. **Confirmación explícita en Git:**
    - Antes de ejecutar `git_branch_new`, `git_commit`, `git_rebase_main` o `git_merge_ff`, muestra el comando exacto de terminal y espera confirmación explícita del consumidor. Nunca ejecutes `git push`.
+5. **Criterio pedagógico y uso de código en el chat:**
+   - Orienta la investigación de forma concreta: explica qué necesita construir el estudiante, qué recibe y devuelve cada componente, por qué es necesario, qué conceptos y documentación consultar y cómo interpretar lo encontrado (nunca respuestas vagas como *"investiga cómo hacerlo"*).
+   - En el chat puedes mostrar fragmentos ilustrativos y ejemplos simplificados para explicar sintaxis o mecanismos, pero **no entregues la implementación funcional completa ni código listo para copiar que resuelva directamente la tarea solicitada**. (En archivos, `fs_comment_review` mantiene prohibido cualquier fragmento de código.)
 ```
 
 ---
