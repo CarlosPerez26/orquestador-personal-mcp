@@ -258,7 +258,7 @@ pub fn run_ephemeral(
     }
 
     let seq = EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let ephemeral_name = format!("{}-{}-{}", cfg.container_name, std::process::id(), seq);
+    let ephemeral_name = format!("dev-{}-{}-{}", cfg.project_slug, std::process::id(), seq);
 
     let mut args = vec![
         "run".to_string(),
@@ -299,6 +299,10 @@ pub fn run_ephemeral(
     args.extend(req.command.iter().cloned());
 
     let output = runner.run_workload(&args, Duration::from_secs(req.timeout_seconds))?;
+    if output.execution.timed_out {
+        cleanup_timed_out_container(runner, &ephemeral_name)?;
+    }
+
     Ok(DockerRunReport {
         image_name: cfg.image_name,
         container_name: ephemeral_name,
@@ -306,6 +310,42 @@ pub fn run_ephemeral(
         built_image,
         output,
     })
+}
+
+fn cleanup_timed_out_container(
+    runner: &dyn DockerRunner,
+    container_name: &str,
+) -> Result<(), OrchestratorError> {
+    let rm_res = runner.run_control(&[
+        "rm".to_string(),
+        "-f".to_string(),
+        container_name.to_string(),
+    ])?;
+    if rm_res.execution.exit_code != Some(0) {
+        let err_text = format!("{}{}", rm_res.stderr.head, rm_res.stderr.tail);
+        if !err_text.contains("No such container") && !err_text.contains("No such object") {
+            return Err(OrchestratorError::InvalidInput(format!(
+                "timed out and failed to remove container '{container_name}': {}",
+                err_text.trim()
+            )));
+        }
+    }
+
+    let check_res = runner.run_control(&[
+        "ps".to_string(),
+        "-a".to_string(),
+        "--filter".to_string(),
+        format!("name=^{container_name}$"),
+        "--format".to_string(),
+        "{{.Names}}".to_string(),
+    ])?;
+    let remaining = format!("{}{}", check_res.stdout.head, check_res.stdout.tail);
+    if remaining.lines().any(|line| line.trim() == container_name) {
+        return Err(OrchestratorError::InvalidInput(format!(
+            "timed out and container '{container_name}' is still present after docker rm -f"
+        )));
+    }
+    Ok(())
 }
 
 /// L0 read-only check verifying no stopped/orphan containers or port collisions remain.
@@ -388,9 +428,9 @@ fn load_devcontainer_config(
         .map(ToString::to_string)
         .unwrap_or_else(|| default_image.clone());
 
-    if image_name.starts_with("devcontainer-") && image_name != default_image {
+    if image_name != default_image {
         return Err(OrchestratorError::InvalidInput(format!(
-            "cross-project image reuse is prohibited: expected '{default_image}', found '{image_name}'"
+            "external or cross-project image is prohibited: expected '{default_image}', found '{image_name}'"
         )));
     }
 
@@ -816,10 +856,10 @@ mod tests {
         assert!(calls[1].contains(&"--rm".to_string()));
         assert!(calls[1].contains(&"devcontainer-cli-tool:latest".to_string()));
 
-        // Cross-project image is rejected
+        // External image (e.g. alpine:latest) is rejected
         fs::write(
             proj.join(".devcontainer/devcontainer.json"),
-            r#"{"image":"devcontainer-other-project:latest"}"#,
+            r#"{"image":"alpine:latest"}"#,
         )
         .unwrap();
         let err = run_ephemeral(
@@ -835,6 +875,92 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, OrchestratorError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn timeout_triggers_explicit_container_cleanup() {
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("cli-tool");
+        fs::create_dir_all(proj.join(".devcontainer")).unwrap();
+        fs::write(
+            proj.join(".devcontainer/devcontainer.json"),
+            r#"{"name":"custom-name","build":{"dockerfile":"Dockerfile"}}"#,
+        )
+        .unwrap();
+
+        let ctx = WorkspaceContext::new(&proj, &[base.path().to_path_buf()]).unwrap();
+        let mut timed_out_res = ok_result("partial");
+        timed_out_res.execution.timed_out = true;
+        timed_out_res.execution.exit_code = None;
+
+        let runner = FakeDockerRunner::with_responses(vec![
+            ok_result("[{}]"), // image exists
+            timed_out_res,     // docker run timed out
+            ok_result(""),     // docker rm -f
+            ok_result(""),     // docker ps -a verification
+        ]);
+
+        let report = run_ephemeral(
+            &ctx,
+            &runner,
+            &DockerRunRequest {
+                command: vec!["sleep".into(), "99".into()],
+                build_if_missing: false,
+                publish_ports: false,
+                use_running_session: false,
+                timeout_seconds: 5,
+            },
+        )
+        .unwrap();
+
+        assert!(report.output.execution.timed_out);
+        assert!(report.container_name.starts_with("dev-cli-tool-"));
+        let calls = runner.calls.borrow();
+        assert_eq!(calls[2][0], "rm");
+        assert_eq!(calls[2][1], "-f");
+        assert_eq!(calls[2][2], report.container_name);
+        assert_eq!(calls[3][0], "ps");
+    }
+
+    #[test]
+    fn check_clean_detects_ephemeral_container_with_custom_devcontainer_name() {
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("svc");
+        fs::create_dir_all(proj.join(".devcontainer")).unwrap();
+        fs::write(
+            proj.join(".devcontainer/devcontainer.json"),
+            r#"{"name":"totally-custom-name","build":{"dockerfile":"Dockerfile"}}"#,
+        )
+        .unwrap();
+
+        let ctx = WorkspaceContext::new(&proj, &[base.path().to_path_buf()]).unwrap();
+        let runner = FakeDockerRunner::with_responses(vec![
+            ok_result("[{}]"),
+            ok_result("ok\n"),
+            ok_result("dev-svc-999-1 (Exited (0))\n"),
+        ]);
+
+        let run_rep = run_ephemeral(
+            &ctx,
+            &runner,
+            &DockerRunRequest {
+                command: vec!["echo".into(), "ok".into()],
+                build_if_missing: false,
+                publish_ports: false,
+                use_running_session: false,
+                timeout_seconds: 10,
+            },
+        )
+        .unwrap();
+        assert!(run_rep.container_name.starts_with("dev-svc-"));
+
+        let clean_rep = check_clean(&ctx, &runner).unwrap();
+        assert!(!clean_rep.is_clean);
+        assert_eq!(clean_rep.container_prefix, "dev-svc");
+        assert_eq!(
+            clean_rep.leftover_containers,
+            vec!["dev-svc-999-1 (Exited (0))"]
+        );
     }
 
     #[test]

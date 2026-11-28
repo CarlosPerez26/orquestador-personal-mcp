@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, Read};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,69 +53,63 @@ pub struct BoundedCommandResult {
     pub execution: ExecutionMetadata,
 }
 
-/// Reads a stream line-by-line into fixed `head` and circular `tail` buffers without unbounded RAM growth.
-pub fn capture_stream<R: Read>(reader: R, limits: OutputLimits) -> io::Result<StreamOutput> {
-    let mut buf_reader = BufReader::new(reader);
-    let mut line = String::new();
+/// Reads a stream in fixed-size byte chunks into bounded `head` and circular `tail` buffers.
+/// Memory usage stays O(max_head_bytes + max_tail_bytes) even on huge single lines without newlines.
+pub fn capture_stream<R: Read>(mut reader: R, limits: OutputLimits) -> io::Result<StreamOutput> {
+    let mut chunk = [0u8; 4096];
     let mut captured_bytes = 0usize;
     let mut truncated = false;
 
-    let mut head = String::new();
+    let mut head_bytes: Vec<u8> = Vec::with_capacity(limits.max_head_bytes.min(4096));
     let mut head_lines = 0usize;
-    let mut in_head = true;
+    let mut in_head = limits.max_head_lines > 0 && limits.max_head_bytes > 0;
 
-    let mut tail_queue: VecDeque<String> = VecDeque::new();
-    let mut tail_bytes = 0usize;
+    let mut tail_ring: VecDeque<u8> = VecDeque::with_capacity(limits.max_tail_bytes.min(4096));
 
     loop {
-        line.clear();
-        let n = buf_reader.read_line(&mut line)?;
+        let n = reader.read(&mut chunk)?;
         if n == 0 {
             break;
         }
         captured_bytes += n;
 
+        let mut offset = 0usize;
         if in_head {
-            let fits_lines = head_lines < limits.max_head_lines;
-            let fits_bytes = head.len() + line.len() <= limits.max_head_bytes;
-            if fits_lines && fits_bytes {
-                head.push_str(&line);
-                head_lines += 1;
-                continue;
+            while offset < n && in_head {
+                if head_bytes.len() >= limits.max_head_bytes || head_lines >= limits.max_head_lines
+                {
+                    in_head = false;
+                    break;
+                }
+                let b = chunk[offset];
+                head_bytes.push(b);
+                offset += 1;
+                if b == b'\n' {
+                    head_lines += 1;
+                    if head_lines >= limits.max_head_lines {
+                        in_head = false;
+                    }
+                }
             }
-            in_head = false;
         }
 
-        truncated = true;
-        if limits.max_tail_lines == 0 || limits.max_tail_bytes == 0 {
-            continue;
-        }
-
-        if line.len() > limits.max_tail_bytes {
-            tail_queue.clear();
-            let slice_start = floor_char_boundary(&line, line.len() - limits.max_tail_bytes);
-            let clipped = line[slice_start..].to_string();
-            tail_bytes = clipped.len();
-            tail_queue.push_back(clipped);
-            continue;
-        }
-
-        tail_bytes += line.len();
-        tail_queue.push_back(line.clone());
-
-        while tail_queue.len() > limits.max_tail_lines || tail_bytes > limits.max_tail_bytes {
-            if let Some(evicted) = tail_queue.pop_front() {
-                tail_bytes = tail_bytes.saturating_sub(evicted.len());
-            } else {
-                break;
+        if offset < n {
+            truncated = true;
+            if limits.max_tail_bytes > 0 && limits.max_tail_lines > 0 {
+                for &b in &chunk[offset..n] {
+                    if tail_ring.len() == limits.max_tail_bytes {
+                        tail_ring.pop_front();
+                    }
+                    tail_ring.push_back(b);
+                }
             }
         }
     }
 
-    let mut tail = String::with_capacity(tail_bytes);
-    for segment in tail_queue {
-        tail.push_str(&segment);
-    }
+    let head = String::from_utf8_lossy(&head_bytes).into_owned();
+    let tail_raw: Vec<u8> = tail_ring.into_iter().collect();
+    let tail_lossy = String::from_utf8_lossy(&tail_raw).into_owned();
+    let tail = trim_to_last_lines(&tail_lossy, limits.max_tail_lines);
 
     Ok(StreamOutput {
         captured_bytes,
@@ -123,6 +117,17 @@ pub fn capture_stream<R: Read>(reader: R, limits: OutputLimits) -> io::Result<St
         head,
         tail,
     })
+}
+
+fn trim_to_last_lines(text: &str, max_lines: usize) -> String {
+    if text.is_empty() || max_lines == 0 {
+        return String::new();
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines.len() <= max_lines {
+        return text.to_string();
+    }
+    lines[lines.len() - max_lines..].concat()
 }
 
 /// Spawns a command, captures `stdout` and `stderr` concurrently with bounded buffers, and enforces a timeout.
@@ -184,14 +189,6 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> io::Result<(Option
     }
 }
 
-fn floor_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,12 +232,47 @@ mod tests {
             max_head_lines: 1,
             max_head_bytes: 10,
             max_tail_lines: 10,
-            max_tail_bytes: 8,
+            max_tail_bytes: 5,
         };
 
         let res = capture_stream(Cursor::new(input.as_bytes()), limits).unwrap();
         assert!(res.truncated);
         assert_eq!(res.head, "h1\n");
         assert_eq!(res.tail, "abcd\n");
+    }
+
+    #[test]
+    fn truncates_huge_single_line_without_newlines_in_bounded_memory() {
+        struct HugeSingleLineReader {
+            remaining: usize,
+        }
+
+        impl Read for HugeSingleLineReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.remaining);
+                for (i, b) in buf[..n].iter_mut().enumerate() {
+                    *b = if self.remaining - i <= 8 { b'Z' } else { b'A' };
+                }
+                self.remaining -= n;
+                Ok(n)
+            }
+        }
+
+        let total = 1_000_000;
+        let limits = OutputLimits {
+            max_head_lines: 10,
+            max_head_bytes: 16,
+            max_tail_lines: 10,
+            max_tail_bytes: 8,
+        };
+
+        let res = capture_stream(HugeSingleLineReader { remaining: total }, limits).unwrap();
+        assert!(res.truncated);
+        assert_eq!(res.captured_bytes, total);
+        assert_eq!(res.head, "AAAAAAAAAAAAAAAA");
+        assert_eq!(res.tail, "ZZZZZZZZ");
     }
 }
