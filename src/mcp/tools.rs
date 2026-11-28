@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use crate::db::EventStore;
 use crate::fs_comment_review::{insert_review_comments, EvidenceType, ReviewCommentInput};
 use crate::fs_scaffold::scaffold_empty_files;
+use crate::orchestrator::{check_changes, create_checkpoint, project_status, ExpectedFileInput};
 use crate::workspace::WorkspaceContext;
 
 /// Strict MCP tool metadata definition.
@@ -101,6 +102,67 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "orchestrator_checkpoint",
+            description: "Registra un evento CHECKPOINT_CREATED en SQLite congelando la intención actual, los archivos esperados y sus hashes físicos SHA-256 al ceder el turno.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": {
+                        "type": "string",
+                        "minLength": 1
+                    },
+                    "intent": {
+                        "type": "string",
+                        "minLength": 1
+                    },
+                    "expected_files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "minLength": 1 },
+                                "expected_role": { "type": "string", "minLength": 1 }
+                            },
+                            "required": ["path", "expected_role"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["workspace_path", "intent", "expected_files"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "orchestrator_check_changes",
+            description: "Compara el estado actual en disco contra el último CHECKPOINT_CREATED y registra CHANGES_DETECTED (modified, untouched, deleted, renamed_*, unexpected, untracked).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": {
+                        "type": "string",
+                        "minLength": 1
+                    }
+                },
+                "required": ["workspace_path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "orchestrator_status",
+            description: "Proyecta la intención vigente, último checkpoint, anotaciones REVIEW abiertas y validez del último check desde el historial SQLite.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": {
+                        "type": "string",
+                        "minLength": 1
+                    }
+                },
+                "required": ["workspace_path"],
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -115,6 +177,13 @@ pub fn call_tool(
     match name {
         "fs_scaffold" => call_fs_scaffold(args, allowed_roots),
         "fs_comment_review" => call_fs_comment_review(args, allowed_roots, store, branch),
+        "orchestrator_checkpoint" => {
+            call_orchestrator_checkpoint(args, allowed_roots, store, branch)
+        }
+        "orchestrator_check_changes" => {
+            call_orchestrator_check_changes(args, allowed_roots, store, branch)
+        }
+        "orchestrator_status" => call_orchestrator_status(args, allowed_roots, store, branch),
         _ => Err(ToolCallError::InvalidParams(format!(
             "unknown tool: {name}"
         ))),
@@ -260,6 +329,104 @@ fn call_fs_comment_review(
         "path": rel_path,
         "inserted": inserted
     }))
+}
+
+fn call_orchestrator_checkpoint(
+    args: &Value,
+    allowed_roots: &[PathBuf],
+    store: &mut EventStore,
+    branch: &str,
+) -> Result<Value, ToolCallError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolCallError::InvalidParams("arguments must be a JSON object".into()))?;
+
+    for key in obj.keys() {
+        if key != "workspace_path" && key != "intent" && key != "expected_files" {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument: {key}"
+            )));
+        }
+    }
+
+    let workspace_path = require_non_empty_str(obj.get("workspace_path"), "workspace_path")?;
+    let intent = require_non_empty_str(obj.get("intent"), "intent")?;
+    let expected_arr = obj
+        .get("expected_files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolCallError::InvalidParams("expected_files must be an array".into()))?;
+
+    let mut expected_files = Vec::with_capacity(expected_arr.len());
+    for item in expected_arr {
+        let item_obj = item.as_object().ok_or_else(|| {
+            ToolCallError::InvalidParams("each expected_file must be a JSON object".into())
+        })?;
+        for key in item_obj.keys() {
+            if key != "path" && key != "expected_role" {
+                return Err(ToolCallError::InvalidParams(format!(
+                    "unknown expected_file argument: {key}"
+                )));
+            }
+        }
+        let path = require_non_empty_str(item_obj.get("path"), "path")?.to_string();
+        let expected_role =
+            require_non_empty_str(item_obj.get("expected_role"), "expected_role")?.to_string();
+        expected_files.push(ExpectedFileInput {
+            path,
+            expected_role,
+        });
+    }
+
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let res = create_checkpoint(&ctx, store, branch, intent, &expected_files)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+
+    serde_json::to_value(res).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_orchestrator_check_changes(
+    args: &Value,
+    allowed_roots: &[PathBuf],
+    store: &mut EventStore,
+    branch: &str,
+) -> Result<Value, ToolCallError> {
+    let workspace_path = parse_workspace_only_arg(args)?;
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let report =
+        check_changes(&ctx, store, branch).map_err(|e| ToolCallError::Execution(e.to_string()))?;
+
+    serde_json::to_value(report).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_orchestrator_status(
+    args: &Value,
+    allowed_roots: &[PathBuf],
+    store: &EventStore,
+    branch: &str,
+) -> Result<Value, ToolCallError> {
+    let workspace_path = parse_workspace_only_arg(args)?;
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let status =
+        project_status(&ctx, store, branch).map_err(|e| ToolCallError::Execution(e.to_string()))?;
+
+    serde_json::to_value(status).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn parse_workspace_only_arg(args: &Value) -> Result<&str, ToolCallError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolCallError::InvalidParams("arguments must be a JSON object".into()))?;
+    for key in obj.keys() {
+        if key != "workspace_path" {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument: {key}"
+            )));
+        }
+    }
+    require_non_empty_str(obj.get("workspace_path"), "workspace_path")
 }
 
 fn require_non_empty_str<'a>(
