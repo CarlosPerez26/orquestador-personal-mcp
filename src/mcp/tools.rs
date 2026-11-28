@@ -920,7 +920,7 @@ fn call_git_merge_ff(args: &Value, allowed_roots: &[PathBuf]) -> Result<Value, T
     }
     let workspace_path = require_non_empty_str(obj.get("workspace_path"), "workspace_path")?;
     let branch_name = require_non_empty_str(obj.get("branch_name"), "branch_name")?;
-    let delete_branch = optional_bool(obj.get("delete_branch"), "delete_branch", true)?;
+    let delete_branch = optional_bool(obj.get("delete_branch"), "delete_branch", false)?;
     let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
         .map_err(|e| ToolCallError::Execution(e.to_string()))?;
     let msg = git_merge_ff(&ctx, branch_name, delete_branch)

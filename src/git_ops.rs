@@ -97,6 +97,32 @@ fn head_short_hash(root: &Path) -> String {
         .unwrap_or_else(|_| "unborn".to_string())
 }
 
+fn resolve_commit_oid(root: &Path, ref_name: &str) -> Result<String, OrchestratorError> {
+    let trimmed = ref_name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(OrchestratorError::InvalidInput(format!(
+            "invalid git reference: '{ref_name}'"
+        )));
+    }
+    let spec = format!("{trimmed}^{{commit}}");
+    let out = run_git(root, &["rev-parse", "--verify", "--end-of-options", &spec])?;
+    Ok(out.trim().to_string())
+}
+
+fn ensure_local_branch_exists(root: &Path, branch_name: &str) -> Result<(), OrchestratorError> {
+    let trimmed = branch_name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains("..") {
+        return Err(OrchestratorError::InvalidInput(format!(
+            "invalid local branch name: '{branch_name}'"
+        )));
+    }
+    let full_ref = format!("refs/heads/{trimmed}");
+    run_git(root, &["show-ref", "--verify", "--quiet", &full_ref]).map_err(|_| {
+        OrchestratorError::InvalidInput(format!("local branch does not exist: '{trimmed}'"))
+    })?;
+    Ok(())
+}
+
 fn base_branch_name(root: &Path) -> Result<String, OrchestratorError> {
     if run_git(root, &["rev-parse", "--verify", "main"]).is_ok() {
         return Ok("main".to_string());
@@ -199,7 +225,9 @@ pub fn git_diff(
                 OrchestratorError::InvalidInput("base_ref is required when mode is 'range'".into())
             })?;
             let target = target_ref.unwrap_or("HEAD");
-            args.push(format!("{base}..{target}"));
+            let base_oid = resolve_commit_oid(ctx.root(), base)?;
+            let target_oid = resolve_commit_oid(ctx.root(), target)?;
+            args.push(format!("{base_oid}..{target_oid}"));
         }
         _ => {
             return Err(OrchestratorError::InvalidInput(format!(
@@ -242,6 +270,7 @@ pub fn git_branch_new(
     let trimmed = branch_name.trim();
     if trimmed.len() < 2
         || trimmed.len() > 80
+        || trimmed.starts_with('-')
         || matches!(trimmed, "main" | "master" | "HEAD")
         || trimmed.contains(' ')
         || trimmed.contains("..")
@@ -414,11 +443,13 @@ pub fn git_merge_ff(
     delete_branch: bool,
 ) -> Result<String, OrchestratorError> {
     let trimmed = branch_name.trim();
-    if matches!(trimmed, "main" | "master" | "HEAD" | "") {
+    if matches!(trimmed, "main" | "master" | "HEAD" | "") || trimmed.starts_with('-') {
         return Err(OrchestratorError::InvalidInput(format!(
             "invalid target branch for merge: '{branch_name}'"
         )));
     }
+
+    ensure_local_branch_exists(ctx.root(), trimmed)?;
 
     let status = git_status(ctx)?;
     if !status.is_clean {
@@ -428,8 +459,18 @@ pub fn git_merge_ff(
     }
 
     let base = base_branch_name(ctx.root())?;
+    if run_git(ctx.root(), &["merge-base", "--is-ancestor", &base, trimmed]).is_err() {
+        return Err(OrchestratorError::InvalidInput(format!(
+            "branch '{trimmed}' cannot be fast-forward merged into '{base}'; rebase first"
+        )));
+    }
+
+    let original_branch = status.branch;
     run_git(ctx.root(), &["switch", &base])?;
-    run_git(ctx.root(), &["merge", "--ff-only", trimmed])?;
+    if let Err(err) = run_git(ctx.root(), &["merge", "--ff-only", trimmed]) {
+        let _ = run_git(ctx.root(), &["switch", &original_branch]);
+        return Err(err);
+    }
     if delete_branch {
         run_git(ctx.root(), &["branch", "-d", trimmed])?;
     }
@@ -445,13 +486,17 @@ pub fn git_dep_graph(
     format: &str,
 ) -> Result<GitDepGraphReport, OrchestratorError> {
     let root = ctx.root();
-    let changed_raw = if target_ref == "WORKTREE" {
-        run_git(root, &["diff", "--name-only", base_ref])?
+    let base_oid = resolve_commit_oid(root, base_ref)?;
+
+    let (changed_raw, target_oid_opt) = if target_ref == "WORKTREE" {
+        (run_git(root, &["diff", "--name-only", &base_oid])?, None)
     } else {
-        run_git(
+        let target_oid = resolve_commit_oid(root, target_ref)?;
+        let raw = run_git(
             root,
-            &["diff", "--name-only", &format!("{base_ref}..{target_ref}")],
-        )?
+            &["diff", "--name-only", &format!("{base_oid}..{target_oid}")],
+        )?;
+        (raw, Some(target_oid))
     };
 
     let modified: BTreeSet<String> = changed_raw
@@ -461,7 +506,10 @@ pub fn git_dep_graph(
         .map(|l| l.replace('\\', "/"))
         .collect();
 
-    let tracked_raw = run_git(root, &["ls-files"])?;
+    let tracked_raw = match &target_oid_opt {
+        Some(oid) => run_git(root, &["ls-tree", "-r", "--name-only", oid])?,
+        None => run_git(root, &["ls-files"])?,
+    };
     let tracked: Vec<String> = tracked_raw
         .lines()
         .map(str::trim)
@@ -474,10 +522,6 @@ pub fn git_dep_graph(
     let mut unresolved = Vec::new();
 
     for file in &tracked {
-        let abs = root.join(file);
-        let Ok(content) = fs::read_to_string(&abs) else {
-            continue;
-        };
         let ext = Path::new(file)
             .extension()
             .and_then(|e| e.to_str())
@@ -491,6 +535,14 @@ pub fn git_dep_graph(
             }
             continue;
         }
+
+        let content_opt = match &target_oid_opt {
+            Some(oid) => run_git(root, &["show", &format!("{oid}:{file}")]).ok(),
+            None => fs::read_to_string(root.join(file)).ok(),
+        };
+        let Some(content) = content_opt else {
+            continue;
+        };
 
         for mod_file in &modified {
             if mod_file == file {
@@ -739,5 +791,64 @@ mod tests {
         assert_eq!(graph.parent_impacts[0].impacted_by, vec!["helper.rs"]);
         assert_eq!(graph.independent_modified, vec!["data.txt"]);
         assert_eq!(graph.unresolved.len(), 1);
+    }
+
+    #[test]
+    fn rejects_dash_prefixed_git_refs_and_branches() {
+        let (_base, ctx) = init_temp_repo();
+
+        assert!(git_diff(
+            &ctx,
+            "range",
+            Some("--output=/tmp/evil"),
+            Some("HEAD"),
+            None,
+            50
+        )
+        .is_err());
+        assert!(git_dep_graph(&ctx, "--output=/tmp/evil", "WORKTREE", "compact").is_err());
+        assert!(git_dep_graph(&ctx, "HEAD", "--output=/tmp/evil", "compact").is_err());
+        assert!(git_branch_new(&ctx, "--orphan").is_err());
+        assert!(git_merge_ff(&ctx, "--abort", false).is_err());
+    }
+
+    #[test]
+    fn merge_ff_failure_preserves_original_active_branch() {
+        let (_base, ctx) = init_temp_repo();
+
+        git_branch_new(&ctx, "feat/diverged").unwrap();
+        fs::write(ctx.root().join("feat.md"), "feat\n").unwrap();
+        run_git(ctx.root(), &["add", "feat.md"]).unwrap();
+        run_git(ctx.root(), &["commit", "-m", "docs: feat commit"]).unwrap();
+
+        run_git(ctx.root(), &["switch", "main"]).unwrap();
+        fs::write(ctx.root().join("main.md"), "main\n").unwrap();
+        run_git(ctx.root(), &["add", "main.md"]).unwrap();
+        run_git(ctx.root(), &["commit", "-m", "docs: main advance"]).unwrap();
+
+        run_git(ctx.root(), &["switch", "feat/diverged"]).unwrap();
+        let err = git_merge_ff(&ctx, "feat/diverged", false).unwrap_err();
+        assert!(matches!(err, OrchestratorError::InvalidInput(_)));
+        assert_eq!(git_status(&ctx).unwrap().branch, "feat/diverged");
+    }
+
+    #[test]
+    fn dep_graph_reads_target_ref_content_even_when_checked_out_on_another_branch() {
+        let (_base, ctx) = init_temp_repo();
+
+        git_branch_new(&ctx, "feat/target").unwrap();
+        fs::write(ctx.root().join("auth.rs"), "pub fn check() {}\n").unwrap();
+        fs::write(ctx.root().join("app.rs"), "mod auth;\nfn main() {}\n").unwrap();
+        run_git(ctx.root(), &["add", "auth.rs", "app.rs"]).unwrap();
+        run_git(ctx.root(), &["commit", "-m", "feat: add auth and app"]).unwrap();
+
+        // Switch back to main (where auth.rs and app.rs do not exist on disk)
+        run_git(ctx.root(), &["switch", "main"]).unwrap();
+        assert!(!ctx.root().join("app.rs").exists());
+
+        let graph = git_dep_graph(&ctx, "main", "feat/target", "compact").unwrap();
+        assert_eq!(graph.parent_impacts.len(), 1);
+        assert_eq!(graph.parent_impacts[0].parent, "app.rs");
+        assert_eq!(graph.parent_impacts[0].impacted_by, vec!["auth.rs"]);
     }
 }

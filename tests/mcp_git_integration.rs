@@ -129,15 +129,28 @@ fn mcp_git_status_branch_commit_and_merge_flow() {
                     "name": "git_merge_ff",
                     "arguments": {
                         "workspace_path": repo.to_string_lossy(),
-                        "branch_name": "feat/docs",
-                        "delete_branch": true
+                        "branch_name": "feat/docs"
                     }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "git_status",
+                    "arguments": { "workspace_path": repo.to_string_lossy() }
                 }
             }),
         ],
     );
 
-    assert_eq!(r2.len(), 2);
+    assert_eq!(r2.len(), 3);
     assert_eq!(r2[0]["result"]["isError"], false);
     assert_eq!(r2[1]["result"]["isError"], false);
+    assert_eq!(r2[2]["result"]["isError"], false);
+    let status_text = r2[2]["result"]["content"][0]["text"].as_str().unwrap();
+    let status: Value = serde_json::from_str(status_text).unwrap();
+    let branches = status["local_branches"].as_array().unwrap();
+    assert!(branches.iter().any(|b| b["name"] == "feat/docs"));
 }
