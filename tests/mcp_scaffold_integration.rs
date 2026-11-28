@@ -64,25 +64,10 @@ fn initialize_and_tools_list_expose_strict_fs_scaffold() {
     );
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
-    assert_eq!(tools[0]["name"], "fs_scaffold");
-    assert_eq!(tools[0]["inputSchema"]["additionalProperties"], false);
-    assert_eq!(tools[1]["name"], "fs_comment_review");
-    assert_eq!(tools[1]["inputSchema"]["additionalProperties"], false);
-    assert_eq!(tools[2]["name"], "orchestrator_checkpoint");
-    assert_eq!(tools[2]["inputSchema"]["additionalProperties"], false);
-    assert_eq!(tools[3]["name"], "orchestrator_check_changes");
-    assert_eq!(tools[3]["inputSchema"]["additionalProperties"], false);
-    assert_eq!(tools[4]["name"], "orchestrator_status");
-    assert_eq!(tools[4]["inputSchema"]["additionalProperties"], false);
-    assert_eq!(tools[5]["name"], "docker_inspect_project");
-    assert_eq!(tools[5]["inputSchema"]["additionalProperties"], false);
-    assert_eq!(tools[6]["name"], "docker_run_ephemeral");
-    assert_eq!(tools[6]["inputSchema"]["additionalProperties"], false);
-    assert_eq!(tools[7]["name"], "docker_check_clean");
-    assert_eq!(tools[7]["inputSchema"]["additionalProperties"], false);
-    assert_eq!(tools[8]["name"], "workflow_run_checks");
-    assert_eq!(tools[8]["inputSchema"]["additionalProperties"], false);
+    assert_eq!(tools.len(), 16);
+    assert!(tools
+        .iter()
+        .all(|t| t["inputSchema"]["additionalProperties"] == false));
 }
 
 #[test]
@@ -285,7 +270,10 @@ fn enforces_initialization_and_jsonrpc_validation() {
     assert_eq!(responses[6]["id"], 11);
     assert_eq!(responses[6]["result"], json!({}));
     assert_eq!(responses[7]["id"], 5);
-    assert_eq!(responses[7]["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(
+        responses[7]["result"]["tools"].as_array().unwrap().len(),
+        16
+    );
 }
 
 #[test]

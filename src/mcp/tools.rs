@@ -10,6 +10,9 @@ use crate::docker_ops::{
 };
 use crate::fs_comment_review::{insert_review_comments, EvidenceType, ReviewCommentInput};
 use crate::fs_scaffold::scaffold_empty_files;
+use crate::git_ops::{
+    git_branch_new, git_commit, git_dep_graph, git_diff, git_merge_ff, git_rebase_main, git_status,
+};
 use crate::orchestrator::{check_changes, create_checkpoint, project_status, ExpectedFileInput};
 use crate::workflow_ops::run_checks;
 use crate::workspace::WorkspaceContext;
@@ -237,6 +240,110 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "git_status",
+            description: "Consulta la rama activa, árbol limpio/sucio, listas staged/unstaged/untracked y último commit de cada rama local.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": { "type": "string", "minLength": 1 }
+                },
+                "required": ["workspace_path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "git_diff",
+            description: "Muestra el diff acotado (20..=500 líneas) para cambios unstaged, staged o rango entre referencias.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": { "type": "string", "minLength": 1 },
+                    "mode": { "type": "string", "enum": ["unstaged", "staged", "range"] },
+                    "base_ref": { "type": "string", "minLength": 1 },
+                    "target_ref": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string", "minLength": 1 },
+                    "max_lines": { "type": "integer", "minimum": 20, "maximum": 500 }
+                },
+                "required": ["workspace_path", "mode"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "git_dep_graph",
+            description: "Análisis heurístico por lenguaje entre base_ref y target_ref/WORKTREE listando padres afectados, independientes e indeterminados.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": { "type": "string", "minLength": 1 },
+                    "base_ref": { "type": "string", "minLength": 1 },
+                    "target_ref": { "type": "string", "minLength": 1 },
+                    "format": { "type": "string", "enum": ["compact", "mermaid", "json"] }
+                },
+                "required": ["workspace_path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "git_branch_new",
+            description: "Crea y activa una rama desacoplada con árbol limpio (bajo confirmación explícita del consumidor).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": { "type": "string", "minLength": 1 },
+                    "branch_name": { "type": "string", "minLength": 2, "maxLength": 80 }
+                },
+                "required": ["workspace_path", "branch_name"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "git_commit",
+            description: "Prepara únicamente los archivos explícitos indicados, escanea secretos, valida evidencia PASS vigente y crea un commit local (nunca hace push).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": { "type": "string", "minLength": 1 },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "minItems": 1
+                    },
+                    "commit_type": { "type": "string", "enum": ["feat", "fix", "refactor", "test", "docs", "chore"] },
+                    "summary": { "type": "string", "minLength": 5, "maxLength": 72 },
+                    "why": { "type": "string", "minLength": 5, "maxLength": 200 },
+                    "proof": { "type": "string", "minLength": 3, "maxLength": 200 }
+                },
+                "required": ["workspace_path", "files", "commit_type", "summary", "why", "proof"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "git_rebase_main",
+            description: "Sincroniza la rama desacoplada actual sobre main mediante git rebase con árbol limpio.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": { "type": "string", "minLength": 1 }
+                },
+                "required": ["workspace_path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "git_merge_ff",
+            description: "Integra una rama desacoplada en main usando --ff-only y borrado seguro opcional (-d).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": { "type": "string", "minLength": 1 },
+                    "branch_name": { "type": "string", "minLength": 2 },
+                    "delete_branch": { "type": "boolean" }
+                },
+                "required": ["workspace_path", "branch_name"],
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -262,6 +369,13 @@ pub fn call_tool(
         "docker_run_ephemeral" => call_docker_run_ephemeral(args, allowed_roots),
         "docker_check_clean" => call_docker_check_clean(args, allowed_roots),
         "workflow_run_checks" => call_workflow_run_checks(args, allowed_roots, store, branch),
+        "git_status" => call_git_status(args, allowed_roots),
+        "git_diff" => call_git_diff(args, allowed_roots),
+        "git_dep_graph" => call_git_dep_graph(args, allowed_roots),
+        "git_branch_new" => call_git_branch_new(args, allowed_roots),
+        "git_commit" => call_git_commit(args, allowed_roots, store),
+        "git_rebase_main" => call_git_rebase_main(args, allowed_roots),
+        "git_merge_ff" => call_git_merge_ff(args, allowed_roots),
         _ => Err(ToolCallError::InvalidParams(format!(
             "unknown tool: {name}"
         ))),
@@ -650,6 +764,182 @@ fn call_workflow_run_checks(
     .map_err(|e| ToolCallError::Execution(e.to_string()))?;
 
     serde_json::to_value(report).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_git_status(args: &Value, allowed_roots: &[PathBuf]) -> Result<Value, ToolCallError> {
+    let workspace_path = parse_workspace_only_arg(args)?;
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let report = git_status(&ctx).map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    serde_json::to_value(report).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_git_diff(args: &Value, allowed_roots: &[PathBuf]) -> Result<Value, ToolCallError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolCallError::InvalidParams("arguments must be a JSON object".into()))?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "workspace_path" | "mode" | "base_ref" | "target_ref" | "path" | "max_lines"
+        ) {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument: {key}"
+            )));
+        }
+    }
+    let workspace_path = require_non_empty_str(obj.get("workspace_path"), "workspace_path")?;
+    let mode = require_non_empty_str(obj.get("mode"), "mode")?;
+    let base_ref = optional_str(obj.get("base_ref"), "base_ref")?;
+    let target_ref = optional_str(obj.get("target_ref"), "target_ref")?;
+    let path = optional_str(obj.get("path"), "path")?;
+    let max_lines = match obj.get("max_lines") {
+        None => 250,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (20..=500).contains(n))
+            .ok_or_else(|| {
+                ToolCallError::InvalidParams("max_lines must be an integer 20..=500".into())
+            })?,
+    };
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let report = git_diff(&ctx, mode, base_ref, target_ref, path, max_lines)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    serde_json::to_value(report).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_git_dep_graph(args: &Value, allowed_roots: &[PathBuf]) -> Result<Value, ToolCallError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolCallError::InvalidParams("arguments must be a JSON object".into()))?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "workspace_path" | "base_ref" | "target_ref" | "format"
+        ) {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument: {key}"
+            )));
+        }
+    }
+    let workspace_path = require_non_empty_str(obj.get("workspace_path"), "workspace_path")?;
+    let base_ref = optional_str(obj.get("base_ref"), "base_ref")?.unwrap_or("HEAD~1");
+    let target_ref = optional_str(obj.get("target_ref"), "target_ref")?.unwrap_or("WORKTREE");
+    let format = optional_str(obj.get("format"), "format")?.unwrap_or("compact");
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let report = git_dep_graph(&ctx, base_ref, target_ref, format)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    serde_json::to_value(report).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_git_branch_new(args: &Value, allowed_roots: &[PathBuf]) -> Result<Value, ToolCallError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolCallError::InvalidParams("arguments must be a JSON object".into()))?;
+    for key in obj.keys() {
+        if key != "workspace_path" && key != "branch_name" {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument: {key}"
+            )));
+        }
+    }
+    let workspace_path = require_non_empty_str(obj.get("workspace_path"), "workspace_path")?;
+    let branch_name = require_non_empty_str(obj.get("branch_name"), "branch_name")?;
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let created =
+        git_branch_new(&ctx, branch_name).map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    Ok(json!({ "branch": created }))
+}
+
+fn call_git_commit(
+    args: &Value,
+    allowed_roots: &[PathBuf],
+    store: &mut EventStore,
+) -> Result<Value, ToolCallError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolCallError::InvalidParams("arguments must be a JSON object".into()))?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "workspace_path" | "files" | "commit_type" | "summary" | "why" | "proof"
+        ) {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument: {key}"
+            )));
+        }
+    }
+    let workspace_path = require_non_empty_str(obj.get("workspace_path"), "workspace_path")?;
+    let files_arr = obj
+        .get("files")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| {
+            ToolCallError::InvalidParams("files must be a non-empty array of strings".into())
+        })?;
+    let mut files = Vec::with_capacity(files_arr.len());
+    for item in files_arr {
+        let s = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+            ToolCallError::InvalidParams("each file must be a non-empty string".into())
+        })?;
+        files.push(s.to_string());
+    }
+    let commit_type = require_non_empty_str(obj.get("commit_type"), "commit_type")?;
+    let summary = require_non_empty_str(obj.get("summary"), "summary")?;
+    let why = require_non_empty_str(obj.get("why"), "why")?;
+    let proof = require_non_empty_str(obj.get("proof"), "proof")?;
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let report = git_commit(&ctx, store, &files, commit_type, summary, why, proof)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    serde_json::to_value(report).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_git_rebase_main(args: &Value, allowed_roots: &[PathBuf]) -> Result<Value, ToolCallError> {
+    let workspace_path = parse_workspace_only_arg(args)?;
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let msg = git_rebase_main(&ctx).map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    Ok(json!({ "status": msg }))
+}
+
+fn call_git_merge_ff(args: &Value, allowed_roots: &[PathBuf]) -> Result<Value, ToolCallError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolCallError::InvalidParams("arguments must be a JSON object".into()))?;
+    for key in obj.keys() {
+        if key != "workspace_path" && key != "branch_name" && key != "delete_branch" {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument: {key}"
+            )));
+        }
+    }
+    let workspace_path = require_non_empty_str(obj.get("workspace_path"), "workspace_path")?;
+    let branch_name = require_non_empty_str(obj.get("branch_name"), "branch_name")?;
+    let delete_branch = optional_bool(obj.get("delete_branch"), "delete_branch", true)?;
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let msg = git_merge_ff(&ctx, branch_name, delete_branch)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    Ok(json!({ "status": msg }))
+}
+
+fn optional_str<'a>(val: Option<&'a Value>, field: &str) -> Result<Option<&'a str>, ToolCallError> {
+    match val {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Some)
+            .ok_or_else(|| {
+                ToolCallError::InvalidParams(format!("{field} must be a non-empty string"))
+            }),
+    }
 }
 
 fn optional_bool(val: Option<&Value>, field: &str, default: bool) -> Result<bool, ToolCallError> {

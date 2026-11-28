@@ -4,6 +4,7 @@ pub mod error;
 pub mod fingerprint;
 pub mod fs_comment_review;
 pub mod fs_scaffold;
+pub mod git_ops;
 pub mod mcp;
 pub mod orchestrator;
 pub mod output;
