@@ -8,6 +8,14 @@ use crate::mcp::tools::{call_tool, tool_definitions, ToolCallError};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
+const SERVER_INSTRUCTIONS: &str = "\
+orquestador-personal-mcp es un orquestador guiado y seguro: el consumidor (estudiante) es el autor del código funcional.
+1. Comprender e inspeccionar antes de actuar: lee README.md si existe y ejecuta docker_inspect_project, git_status y orchestrator_status. Si falta Git o .devcontainer/, interprétalo como estado inicial esperado y orienta recomendando opciones sin imponerlas.
+2. Preparar sin implementar: al acordar una estructura o módulo, crea archivos vacíos (0 bytes) con fs_scaffold y registra hitos relevantes con orchestrator_checkpoint. Nunca escribas ni entregues la implementación funcional completa.
+3. Enseñar: explica componentes, entradas/salidas, responsabilidades, conceptos y documentación; usa ejemplos ilustrativos cuando ayuden.
+4. Acompañar y verificar según la evidencia: tras cambios del consumidor, usa orchestrator_check_changes; ejecuta validaciones aisladas con workflow_run_checks (o docker_run_ephemeral y docker_check_clean) y anota REVIEW: con fs_comment_review en el orden que requiera la evidencia (p. ej., correr pruebas antes de citar evidencia test).
+5. Reconocer límites: si una herramienta no está disponible o aparece diferida en el cliente, verifica/actívala o informa el límite real sin improvisar escrituras fuera del contrato.";
+
 /// Minimal line-delimited JSON-RPC 2.0 MCP server over stdio.
 pub struct McpServer {
     allowed_roots: Vec<PathBuf>,
@@ -115,7 +123,8 @@ impl McpServer {
                             "serverInfo": {
                                 "name": env!("CARGO_PKG_NAME"),
                                 "version": env!("CARGO_PKG_VERSION")
-                            }
+                            },
+                            "instructions": SERVER_INSTRUCTIONS
                         }),
                     )
                 }

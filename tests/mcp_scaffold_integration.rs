@@ -62,6 +62,23 @@ fn initialize_and_tools_list_expose_strict_fs_scaffold() {
         responses[0]["result"]["serverInfo"]["name"],
         "orquestador-personal-mcp"
     );
+    let instructions = responses[0]["result"]["instructions"].as_str().unwrap();
+    for required in [
+        "README.md",
+        "docker_inspect_project",
+        "git_status",
+        "orchestrator_status",
+        "fs_scaffold",
+        "orchestrator_checkpoint",
+        "orchestrator_check_changes",
+        "fs_comment_review",
+        "workflow_run_checks",
+    ] {
+        assert!(
+            instructions.contains(required),
+            "initialize.instructions missing '{required}'"
+        );
+    }
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 16);
