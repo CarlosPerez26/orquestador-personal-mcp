@@ -31,7 +31,7 @@ Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo as
 - **Configuración guiada:** `.devcontainer/Dockerfile` y `devcontainer.json` se crean en blanco con `fs_scaffold`. El agente indica qué dependencias y puertos investigar/configurar, el consumidor redacta o aporta la configuración y el agente valida que sea apta para el objetivo antes de ejecutar contenedores.
 - **Ejecución efímera por defecto:** compilaciones, pruebas y linters corren dentro de contenedores `--rm` que se autodestruyen al terminar, sin dejar residuos en `docker ps -a`.
 - **Imagen dedicada por proyecto:** cada proyecto usa su propia imagen (`devcontainer-<proyecto>:latest`) con dependencias mínimas según su dominio y cachés montadas por volumen.
-- **Cero contaminación del host:** si existe `.devcontainer/`, está prohibido instalar dependencias o ejecutar builds/tests en la máquina anfitriona.
+- **Sin ejecución directa en el host (efectos persistentes controlados):** si existe `.devcontainer/`, no se instalan dependencias ni se ejecutan compilaciones o pruebas directamente en el entorno anfitrión. Se reconoce explícitamente que `--rm` elimina el contenedor al finalizar pero mantiene efectos persistentes en el workspace montado, volúmenes, cachés e imágenes; el endurecimiento estricto de seguridad Docker (red, sockets, montajes y límites de recursos) queda diferido para una etapa posterior.
 - **Detección de colisiones:** se valida `.Mounts` y `forwardPorts` antes de reutilizar sesiones o publicar puertos.
 
 ### 4. Git Lineal bajo Confirmación del Consumidor
