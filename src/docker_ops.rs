@@ -546,22 +546,33 @@ fn inspect_container_mounts(
     }
 
     let out = format!("{}{}", res.stdout.head, res.stdout.tail);
-    let mounts: Value = serde_json::from_str(out.trim()).unwrap_or(Value::Null);
+    let mounts: Value = serde_json::from_str(out.trim())
+        .map_err(|e| format!("invalid .Mounts JSON for container '{container_name}': {e}"))?;
     let expected = normalize_path_str(workspace_root);
 
-    if let Some(arr) = mounts.as_array() {
-        for m in arr {
-            let dest = m.get("Destination").and_then(Value::as_str).unwrap_or("");
-            let src = m.get("Source").and_then(Value::as_str).unwrap_or("");
-            if dest == workspace_folder && !src.is_empty() {
-                let src_norm = src.replace('\\', "/");
-                if src_norm != expected {
-                    return Ok(Some(format!(
-                        "container '{container_name}' is mounted to '{src_norm}', expected '{expected}'"
-                    )));
-                }
+    let arr = mounts
+        .as_array()
+        .ok_or_else(|| format!("unexpected .Mounts format for container '{container_name}'"))?;
+
+    let mut found_expected_mount = false;
+    for m in arr {
+        let dest = m.get("Destination").and_then(Value::as_str).unwrap_or("");
+        let src = m.get("Source").and_then(Value::as_str).unwrap_or("");
+        if dest == workspace_folder {
+            let src_norm = src.replace('\\', "/");
+            if src_norm != expected {
+                return Ok(Some(format!(
+                    "container '{container_name}' is mounted to '{src_norm}', expected '{expected}'"
+                )));
             }
+            found_expected_mount = true;
         }
+    }
+
+    if !found_expected_mount {
+        return Ok(Some(format!(
+            "container '{container_name}' does not mount workspace folder '{workspace_folder}' from '{expected}'"
+        )));
     }
 
     Ok(None)
@@ -1073,6 +1084,26 @@ mod tests {
         let ctx = WorkspaceContext::new(&proj, &[base.path().to_path_buf()]).unwrap();
         let runner = FakeDockerRunner::with_responses(vec![ok_result(
             r#"[{"Source":"/other/project","Destination":"/workspaces/custom-app"}]"#,
+        )]);
+
+        let report = inspect_project(&ctx, &runner).unwrap();
+        assert!(report.container_collision.is_some());
+    }
+
+    #[test]
+    fn inspect_detects_missing_workspace_mount_on_existing_container() {
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("web-api");
+        fs::create_dir_all(proj.join(".devcontainer")).unwrap();
+        fs::write(
+            proj.join(".devcontainer/devcontainer.json"),
+            r#"{"name":"dev-web-api","workspaceFolder":"/workspaces/custom-app","build":{"dockerfile":"Dockerfile"}}"#,
+        )
+        .unwrap();
+
+        let ctx = WorkspaceContext::new(&proj, &[base.path().to_path_buf()]).unwrap();
+        let runner = FakeDockerRunner::with_responses(vec![ok_result(
+            r#"[{"Source":"/some/other","Destination":"/other"}]"#,
         )]);
 
         let report = inspect_project(&ctx, &runner).unwrap();
