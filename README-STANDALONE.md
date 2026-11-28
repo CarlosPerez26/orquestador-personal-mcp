@@ -18,7 +18,8 @@ Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete conti
 1. Crea `.agents/plugins/orquestador-personal-mcp/plugin.json`:
 ```json
 {
-  "name": "orquestador-personal-mcp"
+  "name": "orquestador-personal-mcp",
+  "version": "0.1.0"
 }
 ```
 2. Crea `.agents/plugins/orquestador-personal-mcp/mcp_config.json`:
@@ -63,23 +64,30 @@ Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete conti
 ### Opción C: OpenCode (`opencode.json`)
 ```json
 {
-  "$schema": "https://opencode.ac/config.json",
+  "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "orquestador-personal-mcp": {
-      "type": "local",
-      "command": [
-        "<RUTA_ABSOLUTA_DEL_PROYECTO>/orquestador-personal-mcp",
-        "--allowed-root",
-        "<RUTA_ABSOLUTA_DEL_PROYECTO>",
-        "--db",
-        "<RUTA_ABSOLUTA_DEL_PROYECTO>/.orquestador-personal-mcp.db",
-        "--branch",
-        "main"
-      ]
+    "servers": {
+      "orquestador-personal-mcp": {
+        "type": "local",
+        "command": [
+          "<RUTA_ABSOLUTA_DEL_PROYECTO>/orquestador-personal-mcp",
+          "--allowed-root",
+          "<RUTA_ABSOLUTA_DEL_PROYECTO>",
+          "--db",
+          "<RUTA_ABSOLUTA_DEL_PROYECTO>/.orquestador-personal-mcp.db",
+          "--branch",
+          "main"
+        ]
+      }
     }
   }
 }
 ```
+
+### Soporte real de reglas y hooks por cliente
+Conectar el servidor MCP no activa automáticamente las restricciones de sesión en todos los clientes:
+- **Antigravity CLI (`agy`):** carga de forma nativa `.agents/plugins/orquestador-personal-mcp/`, `.agents/rules/orquestador-personal-mcp.md` y `.agents/hooks.json` (MCP + restricciones de sesión activos).
+- **Cursor IDE y OpenCode:** las configuraciones anteriores conectan únicamente el servidor MCP, pero **no cargan automáticamente `.agents/rules/` ni `.agents/hooks.json`**. En esos clientes debes configurar manualmente sus reglas o políticas de permisos equivalentes (por ejemplo `.cursor/rules/` o permisos de herramientas en OpenCode) si deseas replicar el bloqueo de escritura/edición nativa.
 
 ---
 
