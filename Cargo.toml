@@ -1,0 +1,18 @@
+[package]
+name = "orquestador-personal-mcp"
+version = "0.1.0"
+edition = "2021"
+authors = ["carlos.perez0826"]
+description = "Servidor MCP en Rust con SQLite embebido para orquestar el desarrollo asistido por IA"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+
+[dev-dependencies]
+tempfile = "3.14"

@@ -1,6 +1,5 @@
 {
   "name": "dev-orquestador-personal-mcp",
-  "image": "devcontainer-orquestador-personal-mcp:latest",
   "build": {
     "dockerfile": "Dockerfile"
   },
