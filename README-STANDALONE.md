@@ -7,9 +7,9 @@ Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete conti
 ## 1. Directivas para el Agente de Arranque
 
 1. **Configuración estrictamente local:** prohibido registrar el servidor de forma global (`agy mcp add`, `~/.gemini/config/mcp_config.json`, etc.). Todos los archivos deben crearse dentro del directorio raíz del proyecto consumidor.
-2. **Rutas absolutas:** obtén la ruta real del proyecto (`pwd`) y úsala en `command`, `--allowed-root` y `--db`.
+2. **Rutas absolutas:** obtén la ruta real del proyecto (`pwd`) para `--allowed-root` y `--db`, y la ruta absoluta del binario `orquestador-personal-mcp` (puede vivir en una carpeta padre compartida o en la raíz del proyecto).
 3. **Aplica la configuración según el cliente:**
-   - **Antigravity CLI (`agy`):** crea `.agents/plugins/orquestador-personal-mcp/`, `.agents/rules/orquestador-personal-mcp.md` y `.agents/hooks.json` (pasos 1, 2 y 3), y pide al usuario recargar `/mcp` para que el servidor y sus hooks tomen el control.
+   - **Antigravity CLI (`agy`):** crea `.agents/plugins/orq/`, `.agents/rules/orquestador-personal-mcp.md` y `.agents/hooks.json` (pasos 1, 2 y 3), y pide al usuario recargar `/mcp` para que el servidor y sus hooks tomen el control.
    - **Cursor IDE y OpenCode:** configura la conexión MCP local (paso 1) y configura por separado las reglas y permisos equivalentes del propio cliente (`.agents/rules/` y `.agents/hooks.json` no se cargan automáticamente en esos clientes).
 
 ---
@@ -17,19 +17,20 @@ Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete conti
 ## 2. Paso 1: Configuración MCP Local según el Cliente
 
 ### Opción A: Antigravity CLI (`agy`) — Plugin local
-1. Crea `.agents/plugins/orquestador-personal-mcp/plugin.json`:
+*(Usa el identificador corto `orq` para el plugin y el servidor de modo que `mcp_<plugin>_<server>_<tool>` no supere el límite de 64 caracteres del cliente y exponga las 16 herramientas.)*
+1. Crea `.agents/plugins/orq/plugin.json`:
 ```json
 {
-  "name": "orquestador-personal-mcp",
+  "name": "orq",
   "version": "0.1.0"
 }
 ```
-2. Crea `.agents/plugins/orquestador-personal-mcp/mcp_config.json`:
+2. Crea `.agents/plugins/orq/mcp_config.json`:
 ```json
 {
   "mcpServers": {
-    "orquestador-personal-mcp": {
-      "command": "<RUTA_ABSOLUTA_DEL_PROYECTO>/orquestador-personal-mcp",
+    "orq": {
+      "command": "<RUTA_ABSOLUTA_DEL_BINARIO>/orquestador-personal-mcp",
       "args": [
         "--allowed-root",
         "<RUTA_ABSOLUTA_DEL_PROYECTO>",
@@ -135,7 +136,7 @@ Crea `.agents/hooks.json` para bloquear las herramientas nativas de escritura/ed
   "orquestador-personal-mcp-policy": {
     "PreToolUse": [
       {
-        "matcher": ".*orquestador-personal-mcp.*",
+        "matcher": ".*orq.*",
         "hooks": [
           {
             "type": "command",
