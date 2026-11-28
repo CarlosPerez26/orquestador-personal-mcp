@@ -27,7 +27,7 @@ Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo as
 - **Alcance real de `.agents/hooks.json` (restricción de cliente y agente, no de SO):** los hooks bloquean las herramientas nativas de escritura y edición conocidas del cliente (y filtros de escritura directa en shell), permitiendo la lectura y el borrado nativos junto con las herramientas de `orquestador-personal-mcp`. Se asume explícitamente que esta barrera delimita **las capacidades de la sesión gobernada** para que el agente conozca sus límites; no constituye un aislamiento de sistema operativo ni impide que procesos externos o invocaciones arbitrarias de bash evadan un filtro.
 
 ### 2. Seguridad de Rutas y Límites Estrictos de Salida
-- **Frontera del workspace (`--allowed-root`):** el servidor arranca con raíces autorizadas explícitas; toda herramienta valida `workspace_path`, deriva un `workspace_id`/`worktree_id` estable y rechaza *symlinks* o *reparse points* externos (mitigando carreras TOCTOU).
+- **Frontera del workspace (`--allowed-root`):** el servidor arranca con raíces autorizadas explícitas; toda herramienta valida `workspace_path`, deriva un `workspace_id` estable y rechaza *symlinks* existentes mediante `symlink_metadata()` (la mitigación completa contra carreras TOCTOU y el manejo específico de *reparse points* en Windows quedan como mejoras pendientes). Para `declared_ignored_inputs` en la huella, se permite consultar la existencia y hash de entradas como `.env.local` sin exponer su contenido y manteniendo bloqueado `.git/`, *traversal* y *symlinks*.
 - **Límites en salidas de comandos:** ninguna herramienta (`docker_*`, `git_*`, `workflow_*`) puede devolver salidas ilimitadas al contexto del agente. `stdout` y `stderr` tienen límites independientes por líneas y bytes totales, capturados en streaming con `head` fijo y buffer circular `tail`.
 - **Esquemas estrictos:** todas las herramientas siguen `ToolDefinition { name, description, input_schema }` con `"additionalProperties": false`.
 
@@ -108,6 +108,21 @@ SQLite conserva un **historial completo de eventos *append-only* sin almacenar c
 | Orquestación | `orchestrator_checkpoint` | L2 | Emite `CHECKPOINT_CREATED` con intención, archivos esperados y hashes físicos SHA-256. |
 | Orquestación | `orchestrator_check_changes` | L0 | Compara disco vs. último checkpoint (`modified`, `untouched`, `deleted`, `renamed_*`, `unexpected`, `untracked`). |
 | Verificación | `workflow_run_checks` | L1/L2 | Ejecuta comandos/argumentos exactos autorizados por ecosistema en `--rm` y registra `functional_fingerprint`. |
+
+---
+
+## Estado de Implementación (Alcanzado vs. Pendiente)
+
+### Alcanzado en el núcleo actual
+- **`src/workspace.rs`:** validación de `--allowed-root`, `workspace_id` determinista y rechazo de *traversal*, rutas protegidas (`.git/`, `.env*`) y *symlinks* existentes mediante `symlink_metadata()` (con excepción acotada para calcular hash de entradas declaradas como `.env.local` sin leer ni exponer su contenido en herramientas de edición).
+- **`src/fs_scaffold.rs`:** creación de archivos vacíos (0 bytes) en lote con prevalidación atómica y rollback *best-effort* de archivos y directorios nuevos creados.
+- **`src/fingerprint.rs`:** huella determinista del filesystem actual (excluyendo líneas `REVIEW:` y artefactos volátiles) con propagación de errores de E/S distintos de `NotFound`.
+- **`src/db.rs`:** persistencia *append-only* de eventos en SQLite (`WAL`).
+
+### Pendiente (próximos incrementos)
+- **Integración Git en `fingerprint.rs`:** lectura de `HEAD`, índice *staged* y reglas de `.gitignore`, junto con herramientas `git_*`.
+- **Superficie MCP y herramientas restantes:** servidor JSON-RPC, `fs_comment_review`, `orchestrator_*`, `docker_*`, `workflow_run_checks`, `.agents/hooks.json` y empaquetado standalone.
+- **Endurecimiento multiplataforma y de concurrencia:** mitigación completa contra TOCTOU, soporte específico de *reparse points* en Windows y endurecimiento estricto de Docker.
 
 ---
 

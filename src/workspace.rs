@@ -71,6 +71,20 @@ impl WorkspaceContext {
 
     /// Resolves a relative path inside the workspace, rejecting traversal, protected files, and symlinks.
     pub fn resolve_relative_path(&self, rel: &str) -> Result<PathBuf, OrchestratorError> {
+        self.resolve_relative_internal(rel, false)
+    }
+
+    /// Resolves a declared input path for fingerprinting only, still rejecting traversal, `.git`, and symlinks,
+    /// while permitting `.env` / `.env.*` so their existence/hash can be tracked without exposing content.
+    pub fn resolve_fingerprint_input_path(&self, rel: &str) -> Result<PathBuf, OrchestratorError> {
+        self.resolve_relative_internal(rel, true)
+    }
+
+    fn resolve_relative_internal(
+        &self,
+        rel: &str,
+        allow_env_files: bool,
+    ) -> Result<PathBuf, OrchestratorError> {
         if rel.trim().is_empty() {
             return Err(OrchestratorError::InvalidInput(
                 "relative path cannot be empty".to_string(),
@@ -87,7 +101,8 @@ impl WorkspaceContext {
             match comp {
                 Component::Normal(seg) => {
                     let s = seg.to_string_lossy();
-                    if s == ".git" || s == ".env" || s.starts_with(".env.") {
+                    let is_env = s == ".env" || s.starts_with(".env.");
+                    if s == ".git" || (is_env && !allow_env_files) {
                         return Err(OrchestratorError::ProtectedPath(rel.to_string()));
                     }
                     clean_parts.push(seg);

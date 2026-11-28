@@ -72,7 +72,7 @@ pub fn compute_functional_fingerprint(
     collect_dir_entries(ctx.root(), ctx.root(), &mut entries)?;
 
     for rel in declared_ignored_inputs {
-        let abs = ctx.resolve_relative_path(rel)?;
+        let abs = ctx.resolve_fingerprint_input_path(rel)?;
         let key = format!("declared:{}", rel.replace('\\', "/"));
         match fs::symlink_metadata(&abs) {
             Ok(meta) if meta.is_file() => {
@@ -214,23 +214,22 @@ mod tests {
         let base = tempdir().unwrap();
         let ctx = WorkspaceContext::new(base.path(), &[base.path().to_path_buf()]).unwrap();
 
-        let fp_missing =
-            compute_functional_fingerprint(&ctx, &["local.config.json".to_string()]).unwrap();
+        let fp_missing = compute_functional_fingerprint(&ctx, &[".env.local".to_string()]).unwrap();
 
         fs::write(base.path().join("empty.rs"), "").unwrap();
         let fp_empty_file =
-            compute_functional_fingerprint(&ctx, &["local.config.json".to_string()]).unwrap();
+            compute_functional_fingerprint(&ctx, &[".env.local".to_string()]).unwrap();
         assert_ne!(fp_missing, fp_empty_file);
 
-        fs::write(base.path().join("local.config.json"), "{\"port\":3000}\n").unwrap();
+        fs::write(base.path().join(".env.local"), "PORT=3000\n").unwrap();
         let fp_with_input =
-            compute_functional_fingerprint(&ctx, &["local.config.json".to_string()]).unwrap();
+            compute_functional_fingerprint(&ctx, &[".env.local".to_string()]).unwrap();
         assert_ne!(fp_empty_file, fp_with_input);
     }
 
     #[cfg(unix)]
     #[test]
-    fn rejects_traversal_protected_and_symlink_in_declared_ignored_inputs() {
+    fn rejects_traversal_git_and_symlink_in_declared_ignored_inputs() {
         use std::os::unix::fs::symlink;
 
         let base = tempdir().unwrap();
@@ -243,7 +242,7 @@ mod tests {
             OrchestratorError::PathOutsideWorkspace(_)
         ));
         assert!(matches!(
-            compute_functional_fingerprint(&ctx, &[".env.local".to_string()]).unwrap_err(),
+            compute_functional_fingerprint(&ctx, &[".git/config".to_string()]).unwrap_err(),
             OrchestratorError::ProtectedPath(_)
         ));
         assert!(matches!(
