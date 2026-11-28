@@ -94,7 +94,7 @@ pub fn run_checks(
 
     let fingerprint_before = compute_functional_fingerprint(ctx, &[])?;
 
-    let docker_report = run_ephemeral(
+    let docker_output = match run_ephemeral(
         ctx,
         runner,
         &DockerRunRequest {
@@ -104,11 +104,62 @@ pub fn run_checks(
             use_running_session: false,
             timeout_seconds,
         },
-    )?;
+    ) {
+        Ok(report) => report.output,
+        Err(OrchestratorError::Infrastructure(msg)) => {
+            let fingerprint_after = compute_functional_fingerprint(ctx, &[])?;
+            let fingerprint_valid = fingerprint_before == fingerprint_after;
+            let output = crate::output::BoundedCommandResult {
+                stdout: crate::output::StreamOutput {
+                    captured_bytes: 0,
+                    truncated: false,
+                    head: String::new(),
+                    tail: String::new(),
+                },
+                stderr: crate::output::StreamOutput {
+                    captured_bytes: msg.len(),
+                    truncated: false,
+                    head: msg,
+                    tail: String::new(),
+                },
+                execution: crate::output::ExecutionMetadata {
+                    exit_code: None,
+                    duration_ms: 0,
+                    timed_out: false,
+                },
+            };
+            let ev = store.append_event(
+                ctx.workspace_id(),
+                branch,
+                EventKind::ChecksExecuted,
+                &json!({
+                    "command": command,
+                    "exit_code": serde_json::Value::Null,
+                    "result_kind": ResultKind::InfrastructureFailure.as_str(),
+                    "fingerprint_before": fingerprint_before,
+                    "fingerprint_after": fingerprint_after,
+                    "functional_fingerprint": fingerprint_after,
+                    "fingerprint_valid": fingerprint_valid,
+                    "duration_ms": 0,
+                    "timed_out": false,
+                }),
+            )?;
+            return Ok(WorkflowCheckReport {
+                event_id: ev.id,
+                command: command.to_vec(),
+                result_kind: ResultKind::InfrastructureFailure,
+                fingerprint_before,
+                fingerprint_after,
+                fingerprint_valid,
+                output,
+            });
+        }
+        Err(other) => return Err(other),
+    };
 
     let fingerprint_after = compute_functional_fingerprint(ctx, &[])?;
     let fingerprint_valid = fingerprint_before == fingerprint_after;
-    let result_kind = classify_result(command, &docker_report.output, fingerprint_valid);
+    let result_kind = classify_result(command, &docker_output, fingerprint_valid);
 
     let ev = store.append_event(
         ctx.workspace_id(),
@@ -116,14 +167,14 @@ pub fn run_checks(
         EventKind::ChecksExecuted,
         &json!({
             "command": command,
-            "exit_code": docker_report.output.execution.exit_code,
+            "exit_code": docker_output.execution.exit_code,
             "result_kind": result_kind.as_str(),
             "fingerprint_before": fingerprint_before,
             "fingerprint_after": fingerprint_after,
             "functional_fingerprint": fingerprint_after,
             "fingerprint_valid": fingerprint_valid,
-            "duration_ms": docker_report.output.execution.duration_ms,
-            "timed_out": docker_report.output.execution.timed_out,
+            "duration_ms": docker_output.execution.duration_ms,
+            "timed_out": docker_output.execution.timed_out,
         }),
     )?;
 
@@ -134,7 +185,7 @@ pub fn run_checks(
         fingerprint_before,
         fingerprint_after,
         fingerprint_valid,
-        output: docker_report.output,
+        output: docker_output,
     })
 }
 
@@ -379,5 +430,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r_timeout.result_kind, ResultKind::Timeout);
+    }
+
+    #[test]
+    fn records_infrastructure_failure_when_docker_daemon_is_unavailable() {
+        let base = tempdir().unwrap();
+        let proj = base.path().join("app");
+        fs::create_dir_all(proj.join(".devcontainer")).unwrap();
+        fs::write(
+            proj.join(".devcontainer/devcontainer.json"),
+            r#"{"build":{"dockerfile":"Dockerfile"}}"#,
+        )
+        .unwrap();
+
+        let ctx = WorkspaceContext::new(&proj, &[base.path().to_path_buf()]).unwrap();
+        let mut store = EventStore::open_in_memory().unwrap();
+
+        let runner = FakeRunner::new(vec![
+            make_res(
+                Some(1),
+                "",
+                "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+                false,
+            ),
+            make_res(Some(1), "", "Error: No such image: devcontainer-app:latest", false),
+        ]);
+
+        let report = run_checks(
+            &ctx,
+            &mut store,
+            &runner,
+            "main",
+            &["cargo".into(), "test".into()],
+            30,
+        )
+        .unwrap();
+        assert_eq!(report.result_kind, ResultKind::InfrastructureFailure);
+
+        let events = store.list_events(ctx.workspace_id(), "main").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_kind, EventKind::ChecksExecuted);
+        assert_eq!(events[0].payload["result_kind"], "INFRASTRUCTURE_FAILURE");
+
+        // Truly missing image must still return an error instead of INFRASTRUCTURE_FAILURE
+        let err = run_checks(
+            &ctx,
+            &mut store,
+            &runner,
+            "main",
+            &["cargo".into(), "test".into()],
+            30,
+        )
+        .unwrap_err();
+        assert!(matches!(err, OrchestratorError::InvalidInput(_)));
     }
 }

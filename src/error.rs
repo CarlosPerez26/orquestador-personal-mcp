@@ -24,6 +24,9 @@ pub enum OrchestratorError {
     #[error("review rejected: {0}")]
     ReviewRejected(String),
 
+    #[error("infrastructure error: {0}")]
+    Infrastructure(String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 

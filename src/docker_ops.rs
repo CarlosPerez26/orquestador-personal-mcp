@@ -234,7 +234,11 @@ pub fn run_ephemeral(
     }
 
     let mut built_image = false;
-    if !image_exists(runner, &cfg.image_name).map_err(OrchestratorError::InvalidInput)? {
+    let has_image = match image_exists(runner, &cfg.image_name) {
+        Ok(exists) => exists,
+        Err(infra_err) => return Err(OrchestratorError::Infrastructure(infra_err)),
+    };
+    if !has_image {
         if !req.build_if_missing {
             return Err(OrchestratorError::InvalidInput(format!(
                 "image '{}' not found locally and build_if_missing is false",
@@ -603,7 +607,18 @@ fn image_exists(runner: &dyn DockerRunner, image_name: &str) -> Result<bool, Str
             image_name.to_string(),
         ])
         .map_err(|e| e.to_string())?;
-    Ok(res.execution.exit_code == Some(0))
+    if res.execution.exit_code == Some(0) {
+        return Ok(true);
+    }
+    let err_text = format!("{}{}", res.stderr.head, res.stderr.tail);
+    let err_lower = err_text.to_ascii_lowercase();
+    if err_lower.contains("no such image") || err_lower.contains("no such object") {
+        return Ok(false);
+    }
+    Err(format!(
+        "docker daemon/infrastructure error during image inspect: {}",
+        err_text.trim()
+    ))
 }
 
 fn find_busy_ports(runner: &dyn DockerRunner, ports: &[u16]) -> Result<Vec<u16>, String> {
