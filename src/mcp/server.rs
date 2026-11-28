@@ -10,6 +10,7 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 /// Minimal line-delimited JSON-RPC 2.0 MCP server over stdio.
 pub struct McpServer {
     allowed_roots: Vec<PathBuf>,
+    initialize_received: bool,
     initialized: bool,
 }
 
@@ -17,6 +18,7 @@ impl McpServer {
     pub fn new(allowed_roots: Vec<PathBuf>) -> Self {
         Self {
             allowed_roots,
+            initialize_received: false,
             initialized: false,
         }
     }
@@ -48,16 +50,38 @@ impl McpServer {
 
     /// Handles a single parsed JSON-RPC message; returns `None` for notifications.
     pub fn handle_message(&mut self, msg: &Value) -> Option<Value> {
-        let id = msg.get("id").cloned();
-        let method = msg.get("method").and_then(Value::as_str);
+        if !msg.is_object() {
+            return Some(json_rpc_error(
+                Value::Null,
+                -32600,
+                "invalid request: expected JSON object",
+            ));
+        }
 
-        let Some(method) = method else {
-            return id.map(|id| json_rpc_error(id, -32600, "invalid request: missing method"));
+        let id = msg.get("id").cloned();
+        if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(json_rpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "invalid request: jsonrpc must be \"2.0\"",
+            ));
+        }
+
+        let Some(method) = msg
+            .get("method")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+        else {
+            return Some(json_rpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "invalid request: missing method",
+            ));
         };
 
         // Notifications have no `id` and expect no response.
         if id.is_none() {
-            if method == "notifications/initialized" {
+            if method == "notifications/initialized" && self.initialize_received {
                 self.initialized = true;
             }
             return None;
@@ -67,29 +91,45 @@ impl McpServer {
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         let response = match method {
             "initialize" => {
-                self.initialized = true;
-                json_rpc_result(
-                    id,
-                    json!({
-                        "protocolVersion": PROTOCOL_VERSION,
-                        "capabilities": {
-                            "tools": {}
-                        },
-                        "serverInfo": {
-                            "name": env!("CARGO_PKG_NAME"),
-                            "version": env!("CARGO_PKG_VERSION")
-                        }
-                    }),
-                )
+                if self.initialize_received {
+                    json_rpc_error(id, -32600, "invalid request: server already initialized")
+                } else {
+                    self.initialize_received = true;
+                    json_rpc_result(
+                        id,
+                        json!({
+                            "protocolVersion": PROTOCOL_VERSION,
+                            "capabilities": {
+                                "tools": {}
+                            },
+                            "serverInfo": {
+                                "name": env!("CARGO_PKG_NAME"),
+                                "version": env!("CARGO_PKG_VERSION")
+                            }
+                        }),
+                    )
+                }
             }
             "ping" => json_rpc_result(id, json!({})),
-            "tools/list" => json_rpc_result(
-                id,
-                json!({
-                    "tools": tool_definitions()
-                }),
-            ),
-            "tools/call" => self.handle_tools_call(id, &params),
+            "tools/list" => {
+                if !self.initialized {
+                    json_rpc_error(id, -32002, "server not initialized")
+                } else {
+                    json_rpc_result(
+                        id,
+                        json!({
+                            "tools": tool_definitions()
+                        }),
+                    )
+                }
+            }
+            "tools/call" => {
+                if !self.initialized {
+                    json_rpc_error(id, -32002, "server not initialized")
+                } else {
+                    self.handle_tools_call(id, &params)
+                }
+            }
             _ => json_rpc_error(id, -32601, &format!("method not found: {method}")),
         };
 

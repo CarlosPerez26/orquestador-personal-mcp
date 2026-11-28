@@ -118,10 +118,11 @@ SQLite conserva un **historial completo de eventos *append-only* sin almacenar c
 - **`src/fs_scaffold.rs`:** creación de archivos vacíos (0 bytes) en lote con prevalidación atómica y rollback *best-effort* de archivos y directorios nuevos creados.
 - **`src/fingerprint.rs`:** huella determinista del filesystem actual (excluyendo líneas `REVIEW:` y artefactos volátiles) con propagación de errores de E/S distintos de `NotFound` en `declared_ignored_inputs` (al recorrer el filesystem directamente, aún no filtra por `.gitignore`, por lo que `.env.local` también entra en el recorrido general hasta integrar Git).
 - **`src/db.rs`:** persistencia *append-only* de eventos en SQLite (`WAL`).
+- **`src/mcp/` y `src/main.rs`:** servidor MCP JSON-RPC 2.0 sobre `stdio` (mensajes delimitados por líneas, con validación de inicialización `initialize` + `notifications/initialized`) que expone **1 de las 16 herramientas del catálogo contractual (`fs_scaffold`)**, validada con pruebas de integración y subproceso stdio real.
 
 ### Pendiente (próximos incrementos)
 - **Integración Git en `fingerprint.rs`:** lectura de `HEAD`, índice *staged* y reglas de `.gitignore`, junto con herramientas `git_*`.
-- **Superficie MCP y herramientas restantes:** servidor JSON-RPC, `fs_comment_review`, `orchestrator_*`, `docker_*`, `workflow_run_checks`, `.agents/hooks.json` y empaquetado standalone.
+- **Herramientas MCP restantes (15 de 16):** `fs_comment_review`, `orchestrator_*`, `docker_*`, `workflow_run_checks`, `.agents/hooks.json` y empaquetado standalone.
 - **Endurecimiento multiplataforma y de concurrencia:** mitigación completa contra TOCTOU, soporte específico de *reparse points* en Windows y endurecimiento estricto de Docker.
 
 ---

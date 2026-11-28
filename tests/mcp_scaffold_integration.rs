@@ -80,6 +80,20 @@ fn tools_call_fs_scaffold_creates_empty_files_and_rejects_errors() {
     let responses = run_in_process(
         &mut server,
         &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "0.1.0" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }),
             // Valid batch scaffold
             json!({
                 "jsonrpc": "2.0",
@@ -159,19 +173,88 @@ fn tools_call_fs_scaffold_creates_empty_files_and_rejects_errors() {
         ],
     );
 
-    assert_eq!(responses.len(), 6);
-    assert_eq!(responses[0]["result"]["isError"], false);
+    assert_eq!(responses.len(), 7);
+    assert_eq!(responses[0]["id"], 0);
+    assert_eq!(responses[1]["result"]["isError"], false);
     assert_eq!(fs::metadata(project.join("src/main.rs")).unwrap().len(), 0);
     assert_eq!(
         fs::metadata(project.join("tests/smoke.rs")).unwrap().len(),
         0
     );
 
-    assert_eq!(responses[1]["error"]["code"], -32602);
     assert_eq!(responses[2]["error"]["code"], -32602);
-    assert_eq!(responses[3]["result"]["isError"], true);
+    assert_eq!(responses[3]["error"]["code"], -32602);
     assert_eq!(responses[4]["result"]["isError"], true);
     assert_eq!(responses[5]["result"]["isError"], true);
+    assert_eq!(responses[6]["result"]["isError"], true);
+}
+
+#[test]
+fn enforces_initialization_and_jsonrpc_validation() {
+    let base = tempdir().unwrap();
+    let mut server = McpServer::new(vec![base.path().to_path_buf()]);
+
+    let responses = run_in_process(
+        &mut server,
+        &[
+            // Missing jsonrpc: "2.0"
+            json!({
+                "id": 1,
+                "method": "ping"
+            }),
+            // Missing method and missing id must still return invalid request error
+            json!({
+                "jsonrpc": "2.0"
+            }),
+            // tools/list before initialize -> -32002
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list"
+            }),
+            // initialize without notifications/initialized yet
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": {}
+            }),
+            // tools/call before notifications/initialized -> -32002
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "fs_scaffold",
+                    "arguments": {
+                        "workspace_path": base.path().to_string_lossy(),
+                        "paths": ["blocked.rs"]
+                    }
+                }
+            }),
+            // Complete initialization
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }),
+            // Now tools/list succeeds
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/list"
+            }),
+        ],
+    );
+
+    assert_eq!(responses.len(), 6);
+    assert_eq!(responses[0]["error"]["code"], -32600);
+    assert_eq!(responses[1]["error"]["code"], -32600);
+    assert_eq!(responses[2]["error"]["code"], -32002);
+    assert_eq!(responses[3]["id"], 3);
+    assert_eq!(responses[4]["error"]["code"], -32002);
+    assert!(!base.path().join("blocked.rs").exists());
+    assert_eq!(responses[5]["id"], 5);
+    assert_eq!(responses[5]["result"]["tools"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -213,6 +296,13 @@ fn real_stdio_binary_round_trip() {
         assert_eq!(init_resp["id"], 1);
         assert_eq!(init_resp["result"]["protocolVersion"], "2024-11-05");
 
+        let init_notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        writeln!(stdin, "{init_notif}").unwrap();
+        stdin.flush().unwrap();
+
         let call_req = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -235,6 +325,7 @@ fn real_stdio_binary_round_trip() {
         assert_eq!(call_resp["result"]["isError"], false);
     }
 
+    drop(child.stdin.take());
     let status = child.wait().unwrap();
     assert!(status.success());
     assert_eq!(fs::metadata(project.join("src/lib.rs")).unwrap().len(), 0);
