@@ -1,0 +1,160 @@
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+
+use crate::mcp::tools::{call_tool, tool_definitions, ToolCallError};
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Minimal line-delimited JSON-RPC 2.0 MCP server over stdio.
+pub struct McpServer {
+    allowed_roots: Vec<PathBuf>,
+    initialized: bool,
+}
+
+impl McpServer {
+    pub fn new(allowed_roots: Vec<PathBuf>) -> Self {
+        Self {
+            allowed_roots,
+            initialized: false,
+        }
+    }
+
+    /// Processes JSON-RPC requests line-by-line until EOF.
+    pub fn serve_stdio(&mut self, reader: impl BufRead, mut writer: impl Write) -> io::Result<()> {
+        for line_res in reader.lines() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let req: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    let resp = json_rpc_error(Value::Null, -32700, &format!("parse error: {e}"));
+                    write_line(&mut writer, &resp)?;
+                    continue;
+                }
+            };
+
+            if let Some(resp) = self.handle_message(&req) {
+                write_line(&mut writer, &resp)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles a single parsed JSON-RPC message; returns `None` for notifications.
+    pub fn handle_message(&mut self, msg: &Value) -> Option<Value> {
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str);
+
+        let Some(method) = method else {
+            return id.map(|id| json_rpc_error(id, -32600, "invalid request: missing method"));
+        };
+
+        // Notifications have no `id` and expect no response.
+        if id.is_none() {
+            if method == "notifications/initialized" {
+                self.initialized = true;
+            }
+            return None;
+        }
+        let id = id.unwrap();
+
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let response = match method {
+            "initialize" => {
+                self.initialized = true;
+                json_rpc_result(
+                    id,
+                    json!({
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "capabilities": {
+                            "tools": {}
+                        },
+                        "serverInfo": {
+                            "name": env!("CARGO_PKG_NAME"),
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }),
+                )
+            }
+            "ping" => json_rpc_result(id, json!({})),
+            "tools/list" => json_rpc_result(
+                id,
+                json!({
+                    "tools": tool_definitions()
+                }),
+            ),
+            "tools/call" => self.handle_tools_call(id, &params),
+            _ => json_rpc_error(id, -32601, &format!("method not found: {method}")),
+        };
+
+        Some(response)
+    }
+
+    fn handle_tools_call(&self, id: Value, params: &Value) -> Value {
+        let Some(obj) = params.as_object() else {
+            return json_rpc_error(id, -32602, "invalid params: expected object");
+        };
+
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            return json_rpc_error(id, -32602, "invalid params: missing tool name");
+        };
+
+        let args = obj.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+        match call_tool(name, &args, &self.allowed_roots) {
+            Ok(result) => json_rpc_result(
+                id,
+                json!({
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string(&result).unwrap_or_default()
+                    }],
+                    "isError": false
+                }),
+            ),
+            Err(ToolCallError::InvalidParams(msg)) => json_rpc_error(id, -32602, &msg),
+            Err(ToolCallError::Execution(msg)) => json_rpc_result(
+                id,
+                json!({
+                    "content": [{
+                        "type": "text",
+                        "text": msg
+                    }],
+                    "isError": true
+                }),
+            ),
+        }
+    }
+}
+
+fn json_rpc_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+fn json_rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+fn write_line(writer: &mut impl Write, value: &Value) -> io::Result<()> {
+    let encoded = serde_json::to_string(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    writeln!(writer, "{encoded}")?;
+    writer.flush()
+}
