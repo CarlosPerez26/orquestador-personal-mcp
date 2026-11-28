@@ -133,15 +133,19 @@ pub fn inspect_project(
 
     let mut docker_available = true;
     let mut docker_error = None;
-    let container_collision =
-        match inspect_container_mounts(runner, &cfg.container_name, ctx.root()) {
-            Ok(collision) => collision,
-            Err(err) => {
-                docker_available = false;
-                docker_error = Some(err);
-                None
-            }
-        };
+    let container_collision = match inspect_container_mounts(
+        runner,
+        &cfg.container_name,
+        ctx.root(),
+        &cfg.workspace_folder,
+    ) {
+        Ok(collision) => collision,
+        Err(err) => {
+            docker_available = false;
+            docker_error = Some(err);
+            None
+        }
+    };
 
     let port_collisions = if docker_available && !cfg.forward_ports.is_empty() {
         find_busy_ports(runner, &cfg.forward_ports).unwrap_or_default()
@@ -191,8 +195,13 @@ pub fn run_ephemeral(
     }
 
     if req.use_running_session {
-        if let Some(collision) = inspect_container_mounts(runner, &cfg.container_name, ctx.root())
-            .map_err(OrchestratorError::InvalidInput)?
+        if let Some(collision) = inspect_container_mounts(
+            runner,
+            &cfg.container_name,
+            ctx.root(),
+            &cfg.workspace_folder,
+        )
+        .map_err(OrchestratorError::InvalidInput)?
         {
             return Err(OrchestratorError::InvalidInput(collision));
         }
@@ -339,6 +348,12 @@ fn cleanup_timed_out_container(
         "--format".to_string(),
         "{{.Names}}".to_string(),
     ])?;
+    if check_res.execution.exit_code != Some(0) {
+        return Err(OrchestratorError::InvalidInput(format!(
+            "timed out and could not verify cleanup of container '{container_name}': {}{}",
+            check_res.stderr.head, check_res.stderr.tail
+        )));
+    }
     let remaining = format!("{}{}", check_res.stdout.head, check_res.stdout.tail);
     if remaining.lines().any(|line| line.trim() == container_name) {
         return Err(OrchestratorError::InvalidInput(format!(
@@ -446,23 +461,34 @@ fn load_devcontainer_config(
         .unwrap_or("/workspace")
         .to_string();
 
-    let dockerfile_rel = parsed
+    let dockerfile_rel = match parsed
         .get("build")
         .and_then(|b| b.get("dockerfile"))
         .and_then(Value::as_str)
-        .map(|df| {
+    {
+        Some(df) => {
             let parent = Path::new(config_rel)
                 .parent()
                 .unwrap_or_else(|| Path::new(""));
-            normalize_path_str(&parent.join(df))
-        })
-        .or_else(|| {
+            let joined = normalize_path_str(&parent.join(df));
+            let resolved_abs = ctx.resolve_relative_path(&joined)?;
+            let rel = resolved_abs
+                .strip_prefix(ctx.root())
+                .map_err(|e| OrchestratorError::InvalidInput(e.to_string()))?;
+            Some(normalize_path_str(rel))
+        }
+        None => {
             if root.join(".devcontainer/Dockerfile").is_file() {
-                Some(".devcontainer/Dockerfile".to_string())
+                let resolved_abs = ctx.resolve_relative_path(".devcontainer/Dockerfile")?;
+                let rel = resolved_abs
+                    .strip_prefix(ctx.root())
+                    .map_err(|e| OrchestratorError::InvalidInput(e.to_string()))?;
+                Some(normalize_path_str(rel))
             } else {
                 None
             }
-        });
+        }
+    };
 
     let forward_ports: Vec<u16> = parsed
         .get("forwardPorts")
@@ -500,6 +526,7 @@ fn inspect_container_mounts(
     runner: &dyn DockerRunner,
     container_name: &str,
     workspace_root: &Path,
+    workspace_folder: &str,
 ) -> Result<Option<String>, String> {
     let res = runner
         .run_control(&[
@@ -526,7 +553,7 @@ fn inspect_container_mounts(
         for m in arr {
             let dest = m.get("Destination").and_then(Value::as_str).unwrap_or("");
             let src = m.get("Source").and_then(Value::as_str).unwrap_or("");
-            if dest == "/workspace" && !src.is_empty() {
+            if dest == workspace_folder && !src.is_empty() {
                 let src_norm = src.replace('\\', "/");
                 if src_norm != expected {
                     return Ok(Some(format!(
@@ -992,5 +1019,95 @@ mod tests {
         // Propagate docker ps error instead of reporting clean
         let err_runner = FakeDockerRunner::with_responses(vec![err_result(1, "daemon down")]);
         assert!(check_clean(&ctx, &err_runner).is_err());
+    }
+
+    #[test]
+    fn timeout_cleanup_fails_explicitly_when_verification_ps_fails() {
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("cli-tool");
+        fs::create_dir_all(proj.join(".devcontainer")).unwrap();
+        fs::write(
+            proj.join(".devcontainer/devcontainer.json"),
+            r#"{"build":{"dockerfile":"Dockerfile"}}"#,
+        )
+        .unwrap();
+
+        let ctx = WorkspaceContext::new(&proj, &[base.path().to_path_buf()]).unwrap();
+        let mut timed_out_res = ok_result("partial");
+        timed_out_res.execution.timed_out = true;
+        timed_out_res.execution.exit_code = None;
+
+        let runner = FakeDockerRunner::with_responses(vec![
+            ok_result("[{}]"),
+            timed_out_res,
+            ok_result(""),
+            err_result(1, "daemon stopped responding"),
+        ]);
+
+        let err = run_ephemeral(
+            &ctx,
+            &runner,
+            &DockerRunRequest {
+                command: vec!["sleep".into(), "99".into()],
+                build_if_missing: false,
+                publish_ports: false,
+                use_running_session: false,
+                timeout_seconds: 5,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, OrchestratorError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn inspect_detects_mount_collision_with_custom_workspace_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("web-api");
+        fs::create_dir_all(proj.join(".devcontainer")).unwrap();
+        fs::write(
+            proj.join(".devcontainer/devcontainer.json"),
+            r#"{"name":"dev-web-api","workspaceFolder":"/workspaces/custom-app","build":{"dockerfile":"Dockerfile"}}"#,
+        )
+        .unwrap();
+
+        let ctx = WorkspaceContext::new(&proj, &[base.path().to_path_buf()]).unwrap();
+        let runner = FakeDockerRunner::with_responses(vec![ok_result(
+            r#"[{"Source":"/other/project","Destination":"/workspaces/custom-app"}]"#,
+        )]);
+
+        let report = inspect_project(&ctx, &runner).unwrap();
+        assert!(report.container_collision.is_some());
+    }
+
+    #[test]
+    fn rejects_dockerfile_traversal_and_symlink_escape() {
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("app");
+        fs::create_dir_all(proj.join(".devcontainer")).unwrap();
+        fs::write(
+            proj.join(".devcontainer/devcontainer.json"),
+            r#"{"build":{"dockerfile":"../../outside/Dockerfile"}}"#,
+        )
+        .unwrap();
+
+        let ctx = WorkspaceContext::new(&proj, &[base.path().to_path_buf()]).unwrap();
+        let runner = FakeDockerRunner::with_responses(vec![]);
+        let err = inspect_project(&ctx, &runner).unwrap_err();
+        assert!(matches!(err, OrchestratorError::PathOutsideWorkspace(_)));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_df = base.path().join("outside.Dockerfile");
+            fs::write(&outside_df, "FROM rust:1\n").unwrap();
+            symlink(&outside_df, proj.join(".devcontainer/Dockerfile")).unwrap();
+            fs::write(
+                proj.join(".devcontainer/devcontainer.json"),
+                r#"{"build":{"dockerfile":"Dockerfile"}}"#,
+            )
+            .unwrap();
+            let err_sym = inspect_project(&ctx, &runner).unwrap_err();
+            assert!(matches!(err_sym, OrchestratorError::SymlinkRejected(_)));
+        }
     }
 }
