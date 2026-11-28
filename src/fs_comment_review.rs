@@ -394,11 +394,19 @@ fn replace_existing_file(tmp_path: &Path, target: &Path) -> std::io::Result<()> 
             let _ = fs::remove_file(&backup);
             Ok(())
         }
-        Err(e) => {
+        Err(replace_err) => {
             if backup.exists() {
-                let _ = fs::rename(&backup, target);
+                if let Err(restore_err) = fs::rename(&backup, target) {
+                    return Err(std::io::Error::new(
+                        restore_err.kind(),
+                        format!(
+                            "failed to replace target ({replace_err}); failed to restore backup at {} ({restore_err})",
+                            backup.display()
+                        ),
+                    ));
+                }
             }
-            Err(e)
+            Err(replace_err)
         }
     }
 }
