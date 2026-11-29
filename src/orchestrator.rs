@@ -576,6 +576,12 @@ pub fn authorize_phase(
         ));
     }
 
+    if phase == "PREPARACION" {
+        return Err(OrchestratorError::InvalidInput(
+            "PREPARACION phase cannot grant write/edit authorization; use fs_scaffold and orchestrator_checkpoint".to_string(),
+        ));
+    }
+
     let checkpoint = events
         .iter()
         .rev()
@@ -619,19 +625,45 @@ pub fn authorize_phase(
 pub(crate) fn active_phase_authorization_from_events(
     events: &[EventRecord],
 ) -> Option<ActivePhaseAuthorization> {
-    let latest_cp_id = events
+    let latest_cp = events
         .iter()
         .rev()
-        .find(|ev| ev.event_kind == EventKind::CheckpointCreated)
-        .map(|ev| ev.id)
-        .unwrap_or(0);
+        .find(|ev| ev.event_kind == EventKind::CheckpointCreated);
+    let latest_cp_id = latest_cp.map(|ev| ev.id).unwrap_or(0);
     let latest_commit_id = events
         .iter()
         .rev()
         .find(|ev| ev.event_kind == EventKind::CommitCreated)
         .map(|ev| ev.id)
         .unwrap_or(0);
-    let boundary = latest_cp_id.max(latest_commit_id);
+    let latest_scope_accepted_id = events
+        .iter()
+        .rev()
+        .find(|ev| ev.event_kind == EventKind::ScopeAccepted)
+        .map(|ev| ev.id)
+        .unwrap_or(0);
+
+    let mut boundary = latest_cp_id
+        .max(latest_commit_id)
+        .max(latest_scope_accepted_id);
+
+    if let Some(cp) = latest_cp {
+        for (idx, ev) in events.iter().enumerate() {
+            if ev.id > boundary && ev.event_kind == EventKind::ChangesDetected {
+                let expected_fp = expected_snapshot_after_writes(cp, &events[..idx])
+                    .map(|snap| physical_snapshot_fingerprint(&snap));
+                let examined_fp = ev
+                    .payload
+                    .get("examined_physical_fingerprint")
+                    .and_then(Value::as_str);
+                let external_diff = changes_event_requires_scope_acceptance(ev)
+                    || expected_fp.as_deref() != examined_fp;
+                if external_diff {
+                    boundary = ev.id;
+                }
+            }
+        }
+    }
 
     let auth_ev = events
         .iter()
@@ -649,6 +681,14 @@ pub(crate) fn active_phase_authorization_from_events(
             .ok()?,
         allowed_ops: serde_json::from_value(auth_ev.payload.get("allowed_ops")?.clone()).ok()?,
     })
+}
+
+pub(crate) fn workspace_has_unreviewed_external_changes(
+    ctx: &WorkspaceContext,
+    events: &[EventRecord],
+) -> Result<bool, OrchestratorError> {
+    let curr_snapshot = collect_physical_file_hashes(ctx.root())?;
+    Ok(pending_review_reason(events, &curr_snapshot).is_some())
 }
 
 pub(crate) fn physical_snapshot_fingerprint(snapshot: &BTreeMap<String, String>) -> String {

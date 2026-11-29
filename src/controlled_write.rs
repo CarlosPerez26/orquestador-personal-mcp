@@ -8,7 +8,10 @@ use crate::db::{EventKind, EventStore};
 use crate::error::OrchestratorError;
 use crate::fingerprint::sha256_bytes;
 use crate::fs_comment_review::atomic_write_file;
-use crate::orchestrator::{active_phase_authorization_from_events, ActivePhaseAuthorization};
+use crate::orchestrator::{
+    active_phase_authorization_from_events, workspace_has_unreviewed_external_changes,
+    ActivePhaseAuthorization,
+};
 use crate::workspace::{normalize_path_str, WorkspaceContext};
 
 #[cfg(unix)]
@@ -218,6 +221,13 @@ fn require_active_authorization(
                 .to_string(),
         )
     })?;
+
+    if workspace_has_unreviewed_external_changes(ctx, &events)? {
+        return Err(OrchestratorError::InvalidInput(
+            "workspace has unreviewed external changes; run orchestrator_check_changes and request a new PHASE_AUTHORIZED"
+                .to_string(),
+        ));
+    }
 
     if !auth.allowed_files.iter().any(|p| p == norm_path) {
         return Err(OrchestratorError::InvalidInput(format!(

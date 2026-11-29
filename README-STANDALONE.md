@@ -17,7 +17,7 @@ Binario nativo autónomo en **Rust** con **SQLite embebido**. Este paquete conti
 ## 2. Paso 1: Configuración MCP Local según el Cliente
 
 ### Opción A: Antigravity CLI (`agy`) — Plugin local
-*(Usa el identificador corto `orq` para el plugin y el servidor de modo que `mcp_<plugin>_<server>_<tool>` no supere el límite de 64 caracteres del cliente y exponga las 16 herramientas.)*
+*(Usa el identificador corto `orq` para el plugin y el servidor de modo que `mcp_<plugin>_<server>_<tool>` no supere el límite de 64 caracteres del cliente y exponga las 19 herramientas.)*
 1. Crea `.agents/plugins/orq/plugin.json`:
 ```json
 {

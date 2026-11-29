@@ -2,6 +2,7 @@ use std::fs;
 use std::io::Cursor;
 
 use orquestador_personal_mcp::db::EventStore;
+use orquestador_personal_mcp::fingerprint::sha256_bytes;
 use orquestador_personal_mcp::mcp::server::McpServer;
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -387,4 +388,239 @@ fn scope_accepted_only_invocation_does_not_enable_writes_and_unblocks_acceptance
     assert_eq!(resps5[0]["result"]["isError"], false);
     assert_eq!(resps5[1]["result"]["isError"], true);
     assert_eq!(resps5[2]["result"]["isError"], false);
+}
+
+#[test]
+fn external_changes_invalidate_authorization_and_scope_accepted_does_not_reactivate() {
+    let base = tempdir().unwrap();
+    let ws = base.path().to_str().unwrap();
+    let mut server = McpServer::new(vec![base.path().to_path_buf()]);
+
+    let mut msgs = init_messages();
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "fs_scaffold",
+            "arguments": { "workspace_path": ws, "paths": ["src/lib.rs"] }
+        }
+    }));
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "orchestrator_checkpoint",
+            "arguments": {
+                "workspace_path": ws,
+                "intent": "fase docs",
+                "expected_files": [{ "path": "src/lib.rs", "expected_role": "modulo" }]
+            }
+        }
+    }));
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "orchestrator_authorize_phase",
+            "arguments": {
+                "workspace_path": ws,
+                "phase": "DOCS",
+                "allowed_files": ["src/lib.rs"],
+                "allowed_ops": ["write", "edit"]
+            }
+        }
+    }));
+    // Harmless orchestrator_check_changes with no external modifications must NOT invalidate auth
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "orchestrator_check_changes",
+            "arguments": { "workspace_path": ws }
+        }
+    }));
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "fs_write",
+            "arguments": {
+                "workspace_path": ws,
+                "path": "src/lib.rs",
+                "content": "// v1\n",
+                "expected_sha256": EMPTY_SHA256
+            }
+        }
+    }));
+
+    let resps = run_in_process(&mut server, &msgs);
+    assert_eq!(resps[3]["result"]["isError"], false);
+    assert_eq!(resps[4]["result"]["isError"], false);
+    assert_eq!(resps[5]["result"]["isError"], false);
+
+    // User manually edits the authorized file
+    let manual_content = "// manual edit\n";
+    fs::write(base.path().join("src/lib.rs"), manual_content).unwrap();
+    let manual_sha = sha256_bytes(manual_content.as_bytes());
+
+    // Detect external changes
+    let check_res = run_in_process(
+        &mut server,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "orchestrator_check_changes",
+                "arguments": { "workspace_path": ws }
+            }
+        })],
+    );
+    assert_eq!(check_res[0]["result"]["isError"], false);
+    let changes_event_id = parse_tool_payload(&check_res[0])["changes_event_id"]
+        .as_i64()
+        .unwrap();
+
+    // SCOPE_ACCEPTED without write permissions must NOT reactivate prior PHASE_AUTHORIZED
+    let scope_and_write = run_in_process(
+        &mut server,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "orchestrator_authorize_phase",
+                    "arguments": {
+                        "workspace_path": ws,
+                        "phase": "DOCS",
+                        "allowed_files": [],
+                        "allowed_ops": [],
+                        "accept_changes_event_id": changes_event_id
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "orchestrator_status",
+                    "arguments": { "workspace_path": ws }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "fs_edit",
+                    "arguments": {
+                        "workspace_path": ws,
+                        "path": "src/lib.rs",
+                        "expected_sha256": manual_sha,
+                        "edits": [{ "old_text": "// manual edit", "new_text": "// v2" }]
+                    }
+                }
+            }),
+        ],
+    );
+    assert_eq!(scope_and_write[0]["result"]["isError"], false);
+    assert_eq!(
+        parse_tool_payload(&scope_and_write[1])["active_phase_authorization"],
+        Value::Null
+    );
+    assert_eq!(scope_and_write[2]["result"]["isError"], true);
+
+    // Re-authorizing explicitly restores write capability
+    let reauth = run_in_process(
+        &mut server,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "orchestrator_authorize_phase",
+                    "arguments": {
+                        "workspace_path": ws,
+                        "phase": "DOCS",
+                        "allowed_files": ["src/lib.rs"],
+                        "allowed_ops": ["edit"]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "fs_edit",
+                    "arguments": {
+                        "workspace_path": ws,
+                        "path": "src/lib.rs",
+                        "expected_sha256": manual_sha,
+                        "edits": [{ "old_text": "// manual edit", "new_text": "// v2" }]
+                    }
+                }
+            }),
+        ],
+    );
+    assert_eq!(reauth[0]["result"]["isError"], false);
+    assert_eq!(reauth[1]["result"]["isError"], false);
+}
+
+#[test]
+fn preparacion_phase_cannot_authorize_writes() {
+    let base = tempdir().unwrap();
+    let ws = base.path().to_str().unwrap();
+    let mut server = McpServer::new(vec![base.path().to_path_buf()]);
+
+    let mut msgs = init_messages();
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "fs_scaffold",
+            "arguments": { "workspace_path": ws, "paths": ["src/lib.rs"] }
+        }
+    }));
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "orchestrator_checkpoint",
+            "arguments": {
+                "workspace_path": ws,
+                "intent": "preparacion",
+                "expected_files": [{ "path": "src/lib.rs", "expected_role": "modulo" }]
+            }
+        }
+    }));
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "orchestrator_authorize_phase",
+            "arguments": {
+                "workspace_path": ws,
+                "phase": "PREPARACION",
+                "allowed_files": ["src/lib.rs"],
+                "allowed_ops": ["write"]
+            }
+        }
+    }));
+
+    let resps = run_in_process(&mut server, &msgs);
+    assert_eq!(resps[1]["result"]["isError"], false);
+    assert_eq!(resps[2]["result"]["isError"], false);
+    assert_eq!(resps[3]["result"]["isError"], true);
 }
