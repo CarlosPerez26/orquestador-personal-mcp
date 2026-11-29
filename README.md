@@ -1,12 +1,12 @@
 # orquestador-personal-mcp
 
-Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo asistido por IA. En el **contrato v0 actualmente implementado**, el agente gobernado actúa como guía para programadores novatos y **no puede escribir ni editar contenido funcional del proyecto en el host**: únicamente crea archivos en blanco mediante *scaffolding*, inserta anotaciones `REVIEW:` vinculadas a evidencia verificable, explica qué implementar y por qué, y ejecuta validaciones en contenedores Docker `--rm` y Git, dejando al consumidor la libertad de decidir quién escribe el código y con qué herramienta. En el **contrato objetivo v1** (especificado más abajo, pendiente de implementación) se adopta un paradigma de **coautoría estricta por turnos** donde el agente puede escribir mediante MCP bajo autorización humana explícita por fase.
+Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo asistido por IA. Sobre la base histórica **v0** (16 herramientas sin escritura funcional por parte del agente), el **contrato v1 actualmente implementado en `feat/v1-controlled-writing`** adopta un paradigma de **coautoría estricta por turnos** (19 herramientas): el agente puede crear contenido o editar archivos únicamente bajo autorización humana explícita por fase (`PHASE_AUTHORIZED`), validación `expected_sha256`, ejecución aislada en Docker `--rm` y Git lineal bajo confirmación.
 
-> **Estado:** Contrato **v0** implementado y disponible (16 herramientas MCP y modelo de eventos SQLite *append-only*, sin archivo `.toml`). El **Contrato Objetivo v1 (Coautoría Estricta por Turnos)** está documentado más abajo como especificación de diseño, pendiente de implementación en una rama posterior (`feat/v1-controlled-writing`).
+> **Estado:** Contrato **v1** implementado en `feat/v1-controlled-writing` (19 herramientas MCP y modelo de eventos SQLite *append-only*, sin archivo `.toml`). La sección `Contrato Histórico (v0)` se conserva como referencia de la evolución del proyecto.
 
 ---
 
-## Contrato del Proyecto (v0)
+## Contrato Histórico (v0)
 
 ### 1. Frontera de Capacidades de la Sesión (MCP + Hooks)
 > **Principio:** El agente gobernado por el orquestador no puede escribir ni editar contenido funcional del proyecto en el host. Sus únicas operaciones de escritura autorizadas son crear archivos vacíos mediante `fs_scaffold` e insertar anotaciones `REVIEW:` mediante `fs_comment_review`. El consumidor conserva la libertad de decidir quién escribe el código y mediante qué herramienta o sesión.
@@ -119,9 +119,9 @@ SQLite conserva un **historial completo de eventos *append-only* sin almacenar c
 
 ---
 
-## Contrato Objetivo v1: Coautoría Estricta por Turnos *(Diseño / Pendiente de Implementación)*
+## Contrato v1: Coautoría Estricta por Turnos *(Implementado)*
 
-> **Alcance de esta sección:** define el contrato objetivo para **v1**, aún **no implementado** en el binario actual (v0). Su implementación se realizará en una rama dedicada (`feat/v1-controlled-writing`) conservando intactos Rust + SQLite *append-only*, Docker `--rm`, `functional_fingerprint`, huella física por archivo y Git lineal.
+> **Alcance de esta sección:** define el contrato **v1** implementado en la rama `feat/v1-controlled-writing`, conservando intactos Rust + SQLite *append-only*, Docker `--rm`, `functional_fingerprint`, huella física por archivo y Git lineal.
 
 ### 1. Filosofía de operación, único modo y denegación por defecto
 - **Un único modo de operación:** no se separa entre modo estudiante y modo coautor. El agente mantiene autonomía para inspeccionar, preparar estructura vacía, revisar y verificar, pero toda modificación de contenido funcional queda sujeta a autorización humana por fase y pausas entre turnos.
@@ -170,8 +170,8 @@ Dado que `orchestrator_check_changes` compara el disco contra el último `CHECKP
 6. **CIERRE:** verificación final, revisión del usuario y `git_commit` tras confirmación explícita con comando exacto.
 
 ### 4. Escritura controlada y responsabilidades (`fs_write`, `fs_edit`, `fs_comment_review`)
-- **`fs_write` (prevista en v1):** crea contenido en un archivo nuevo o reemplaza el contenido completo de un archivo autorizado.
-- **`fs_edit` (prevista en v1):** aplica ediciones acotadas sobre un archivo existente (coincidencia única del fragmento base), sin reescribir archivos completos innecesariamente.
+- **`fs_write` (implementada en v1):** crea contenido en un archivo nuevo o reemplaza el contenido completo de un archivo autorizado.
+- **`fs_edit` (implementada en v1):** aplica ediciones acotadas sobre un archivo existente (coincidencia única del fragmento base), sin reescribir archivos completos innecesariamente.
 - **`fs_comment_review` (conservada de v0):** señala discrepancias o hallazgos mediante anotaciones `REVIEW:` vinculadas a evidencia verificable sin modificar unilateralmente el código funcional (especialmente útil sobre código editado por el usuario o fuera del alcance autorizado de la fase).
 - **Protección de rutas y huellas:** ambas herramientas nuevas reutilizan `WorkspaceContext` (`--allowed-root`, rutas relativas, bloqueo de `.git/` y `.env*`, rechazo de *symlinks* existentes mediante `symlink_metadata()`), escriben mediante archivo temporal en el mismo directorio y reemplazo tras reverificar la huella (conservando las limitaciones TOCTOU y multiplataforma descritas en el apartado de garantías).
 - **Distinción en `expected_sha256`:**
@@ -187,18 +187,18 @@ Dado que `orchestrator_check_changes` compara el disco contra el último `CHECKP
   - **Distinción entre escrituras del agente y cambios manuales del usuario:** entre un `CHECKPOINT_CREATED` y el siguiente, `WRITE_APPLIED` conserva el `sha256_after` de cada archivo modificado por el agente. Al comparar el hash actual en disco frente al checkpoint y la última `WRITE_APPLIED` de esa ruta, el sistema y el revisor distinguen si el archivo conserva exactamente el estado escrito por el agente (`sha256 == último sha256_after`) o si fue editado manualmente por el usuario después (`sha256 != último sha256_after`).
   - **Fallo entre disco y SQLite (sin atomicidad distribuida):** no existe transacción atómica compartida entre el sistema de archivos y SQLite. Si falla la escritura física, no se registra `WRITE_APPLIED`. Si la escritura física tiene éxito pero falla la inserción de `WRITE_APPLIED` en SQLite, el servidor intenta restaurar el estado previo en disco (*best-effort*, análogo a `fs_comment_review`) y devuelve error explícito informando si la restauración tuvo éxito o si el disco quedó modificado sin evento registrado; nunca reporta éxito silencioso.
 
-### 6. Garantías implementadas, previstas para v1 y riesgos residuales
+### 6. Garantías implementadas, dependencias y riesgos residuales
 
-| Aspecto | Estado | Naturaleza y alcance real |
+| Aspecto | Estado | Naturaleza, alcance y riesgos residuales |
 | :--- | :--- | :--- |
-| Frontera `--allowed-root`, bloqueo `.git/`/`.env*` y rechazo de *symlinks* existentes (`symlink_metadata()`) | **Implementado (v0)** | **Técnica en servidor** (pendientes: mitigación completa TOCTOU, errores en componentes intermedios y *reparse points* en Windows) |
-| Evidencia `PASS` vigente para `git_commit` y `workflow_run_checks` | **Implementado (v0)** | **Técnica en servidor** (`functional_fingerprint` + `workflow_runs`) |
-| Checkpoints físicos y detección de diferencias (`CHECKPOINT_CREATED` / `CHANGES_DETECTED`) | **Implementado (v0)** | **Técnica en servidor** (SQLite *append-only* a nivel de aplicación; sin resistencia criptográfica a manipulación directa de la `.db`) |
-| Protección contra sobrescritura de cambios manuales (`expected_sha256`) | **Previsto (v1)** | **Técnica en servidor** (sujeta a ventana mínima TOCTOU en filesystem local entre verificación y reemplazo) |
-| Límite de archivos/operaciones por fase y trazabilidad agente vs. usuario (`PHASE_AUTHORIZED` -> `WRITE_APPLIED`) | **Previsto (v1)** | **Técnica en servidor** (sin atomicidad distribuida disco + SQLite; rollback *best-effort* si falla SQLite) |
-| Bloqueo de escrituras nativas / `Bash` y autoaprobación selectiva sin wildcard | **Previsto (v1)** | **Dependiente de cliente** (`.agents/hooks.json` en Antigravity; no aplica en otros clientes sin políticas equivalentes) |
-| Confirmación humana en `orchestrator_authorize_phase` (`force_ask`) | **Previsto (v1)** | **Dependiente de cliente** (se omite si `agy` corre con `--dangerously-skip-permissions`) |
-| Pausa conversacional entre turnos tras cerrar fase (`orchestrator_checkpoint`) | **Previsto (v1)** | **Disciplina operativa** apoyada en `force_ask` al pedir la siguiente fase (el servidor no detecta por sí solo si el usuario respondió en el chat) |
+| Frontera `--allowed-root`, bloqueo `.git/`/`.env*` y rechazo de *symlinks* existentes (`symlink_metadata()`) | **Implementado (v0/v1)** | **Técnica en servidor** (riesgos residuales: ventana TOCTOU en filesystem local, errores en componentes intermedios y *reparse points* en Windows) |
+| Evidencia `PASS` vigente para `git_commit` y `workflow_run_checks` | **Implementado (v0/v1)** | **Técnica en servidor** (`functional_fingerprint` + `workflow_runs`; no demuestra corrección semántica ni aísla scripts maliciosos en `--rm`) |
+| Checkpoints físicos y detección de diferencias (`CHECKPOINT_CREATED` / `CHANGES_DETECTED` con `examined_physical_fingerprint`) | **Implementado (v0/v1)** | **Técnica en servidor** (SQLite *append-only* a nivel de aplicación; sin resistencia criptográfica a manipulación directa de la `.db`) |
+| Protección contra sobrescritura de cambios manuales (`expected_sha256` + detección de cambios externos) | **Implementado (v1)** | **Técnica en servidor** (riesgo residual: ventana mínima TOCTOU entre verificación y reemplazo en filesystem local) |
+| Límite por fase/archivos/operaciones, bloqueo en `PREPARACION` y trazabilidad (`PHASE_AUTHORIZED` -> `WRITE_APPLIED`) | **Implementado (v1)** | **Técnica en servidor** (sin atomicidad distribuida disco + SQLite; rollback *best-effort* si falla SQLite) |
+| Bloqueo de escrituras nativas / `Bash` y autoaprobación selectiva sin wildcard | **Implementado en plantilla (v1)** | **Dependiente de cliente** (`.agents/hooks.json` en Antigravity; no aplica en otros clientes sin políticas equivalentes) |
+| Confirmación humana en `orchestrator_authorize_phase` (`force_ask`) | **Implementado en plantilla (v1)** | **Dependiente de cliente** (se omite si `agy` corre con `--dangerously-skip-permissions`) |
+| Pausa conversacional entre turnos y revisión documental en `DOCS` | **Regla operativa (v1)** | **Disciplina operativa** apoyada en `force_ask` al pedir nueva fase (el servidor no detecta por sí solo respuestas en chat ni verifica revisión documental) |
 
 ---
 
@@ -209,7 +209,8 @@ Dado que `orchestrator_check_changes` compara el disco contra el último `CHECKP
 - **`src/fs_scaffold.rs`:** creación de archivos vacíos (0 bytes) en lote con prevalidación atómica y rollback *best-effort* de archivos y directorios nuevos creados.
 - **`src/fingerprint.rs`:** huella determinista del filesystem actual (excluyendo líneas `REVIEW:` y artefactos volátiles) con propagación de errores de E/S distintos de `NotFound` en `declared_ignored_inputs` (al recorrer el filesystem directamente, aún no filtra por `.gitignore`, por lo que `.env.local` también entra en el recorrido general hasta integrar Git).
 - **`src/db.rs`:** persistencia *append-only* de eventos en SQLite (`WAL`).
-- **`src/mcp/` y `src/main.rs`:** servidor MCP JSON-RPC 2.0 sobre `stdio` (mensajes delimitados por líneas, con validación de inicialización `initialize` + `notifications/initialized`) que expone **las 16 herramientas del catálogo contractual**, validadas con pruebas de integración y subproceso stdio real.
+- **`src/mcp/` y `src/main.rs`:** servidor MCP JSON-RPC 2.0 sobre `stdio` (mensajes delimitados por líneas, con validación de inicialización `initialize` + `notifications/initialized` e instrucciones v1) que expone **las 19 herramientas actuales** (16 de v0 + `fs_write`, `fs_edit` y `orchestrator_authorize_phase` de v1), validadas con pruebas de integración y subproceso stdio real.
+- **`src/controlled_write.rs`:** escritura controlada (`fs_write` y `fs_edit`) con validación de `PHASE_AUTHORIZED` vigente, `expected_sha256`, reemplazo atómico vía archivo temporal, registro `WRITE_APPLIED` y rollback *best-effort*.
 - **`src/fs_comment_review.rs`:** inserción en lote (de abajo hacia arriba) de comentarios `REVIEW:` inmutables vinculados a evidencia verificable contra `EventStore`, rechazando saltos de línea, fragmentos de código y duplicados.
 - **`src/orchestrator.rs`:** creación de checkpoints con hashes físicos y huella funcional, detección de cambios (`modified`, `untouched`, `deleted`, `renamed_*` heurístico, `unexpected`, `untracked`) y proyección de estado desde eventos *append-only*.
 - **`src/output.rs` y `src/docker_ops.rs`:** captura acotada en streaming (`head` + `tail` circular) e inspección/ejecución aislada `--rm` por proyecto con detección de colisiones en `.Mounts` y puertos.
