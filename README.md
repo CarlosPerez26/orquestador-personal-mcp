@@ -121,8 +121,12 @@ SQLite conserva un **historial completo de eventos *append-only* sin almacenar c
 
 > **Alcance de esta sección:** define el contrato objetivo para **v1**, aún **no implementado** en el binario actual (v0). Su implementación se realizará en una rama dedicada (`feat/v1-controlled-writing`) conservando intactos Rust + SQLite *append-only*, Docker `--rm`, `functional_fingerprint`, huella física por archivo y Git lineal.
 
-### 1. Filosofía de operación y único modo
+### 1. Filosofía de operación, único modo y denegación por defecto
 - **Un único modo de operación:** no se separa entre modo estudiante y modo coautor. El agente mantiene autonomía para inspeccionar, preparar estructura vacía, revisar y verificar, pero toda modificación de contenido funcional queda sujeta a autorización humana por fase y pausas obligatorias entre turnos.
+- **Regla de denegación por defecto (*default-deny*):** al iniciar el servidor o abrir una sesión, **no existe ninguna fase autorizada** y `fs_write` / `fs_edit` rechazan cualquier escritura. Crear un checkpoint (`orchestrator_checkpoint`) o archivos vacíos (`fs_scaffold`) **no** concede permisos de escritura; una autorización nunca nace de la iniciativa autónoma del agente, sino de una solicitud concreta del usuario seguida de confirmación verificable.
+- **Doble barrera complementaria:**
+  - *Barrera conversacional:* el usuario solicita un cambio, el agente inspecciona/prepara y presenta su propuesta (archivos, operaciones, fase y resultado esperado) sin escribir todavía, y espera el visto bueno del usuario antes de solicitar `orchestrator_authorize_phase`.
+  - *Barrera técnica:* Antigravity exige confirmación con `force_ask` (mostrando fase y archivos concretos) y el servidor Rust rechaza cualquier `fs_write`/`fs_edit` sin autorización válida para esa ruta, operación y fase.
 - **Objetivo:** eliminar la fricción de copiar/pegar manualmente código, `Dockerfile`, configuraciones y documentación sin ceder el control de los cambios ni saltar el ciclo TDD.
 
 ### 2. Clasificación de herramientas y permisos (`.agents/hooks.json`)
@@ -161,7 +165,8 @@ Se elimina cualquier regla general tipo wildcard (`.*orq.*`) que autoapruebe tod
 ### 5. Autorización por fase y nuevos eventos SQLite
 - **`PHASE_AUTHORIZED`:** registra `{ auth_id, checkpoint_event_id, phase, allowed_files, allowed_ops }`.
   - **Sin `max_writes`:** no se añade un contador numérico artificial; el alcance queda acotado por `(checkpoint_event_id, phase, allowed_files, allowed_ops)`.
-  - **Consumo, invalidación y renovación:** una autorización permite operar sobre todos los archivos listados en `allowed_files` dentro de esa fase sin pedir confirmación por cada archivo individual. Se **invalida** automáticamente al registrarse un nuevo `CHECKPOINT_CREATED`, al emitirse otra `PHASE_AUTHORIZED` o al detectarse cambios externos en `orchestrator_check_changes`; una autorización de `ROJO` nunca habilita escribir en `VERDE`. Solo se **renueva** mediante una nueva autorización humana explícita.
+  - **Estado de pausa estricta (`AWAITING_USER_REVIEW`):** al finalizar las ediciones (y verificaciones) de la fase autorizada y ceder el turno, el flujo pasa a `AWAITING_USER_REVIEW`. Mientras este estado esté activo, el servidor **rechaza** iniciar otra fase o conceder nuevas autorizaciones (`orchestrator_authorize_phase` y nuevas escrituras quedan bloqueadas; las lecturas siguen disponibles). La pausa solo se levanta cuando el usuario regresa con nuevas instrucciones y el agente ejecuta `orchestrator_check_changes`.
+  - **Consumo, invalidación y renovación:** una autorización permite operar sobre todos los archivos listados en `allowed_files` dentro de esa fase sin pedir confirmación por cada archivo individual. Se **invalida** automáticamente al entrar en `AWAITING_USER_REVIEW`, al registrarse un nuevo `CHECKPOINT_CREATED`, al emitirse otra `PHASE_AUTHORIZED` o al detectarse cambios externos en `orchestrator_check_changes`; una autorización de `ROJO` nunca habilita escribir en `VERDE`. Solo se **renueva** mediante una nueva solicitud y autorización humana explícita.
 - **`WRITE_APPLIED`:** registra `{ auth_id, phase, op, path, sha256_before, sha256_after }`.
   - **Fallo entre disco y SQLite (sin atomicidad distribuida):** no existe transacción atómica compartida entre el sistema de archivos y SQLite. Si falla la escritura física, no se registra `WRITE_APPLIED`. Si la escritura física tiene éxito pero falla la inserción de `WRITE_APPLIED` en SQLite, el servidor intenta restaurar el estado previo en disco (*best-effort*, análogo a `fs_comment_review`) y devuelve error explícito informando si la restauración tuvo éxito o si el disco quedó modificado sin evento registrado; nunca reporta éxito silencioso.
 
