@@ -1,6 +1,6 @@
 # orquestador-personal-mcp
 
-Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo asistido por IA. Sobre la base histórica **v0** (16 herramientas sin escritura funcional por parte del agente), el **contrato v1 actualmente implementado en `feat/v1-controlled-writing`** adopta un paradigma de **coautoría estricta por turnos** (19 herramientas): el agente puede crear contenido o editar archivos únicamente bajo autorización humana explícita por fase (`PHASE_AUTHORIZED`), validación `expected_sha256`, ejecución aislada en Docker `--rm` y Git lineal bajo confirmación.
+Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo asistido por IA. Sobre la base histórica **v0** (16 herramientas sin escritura funcional por parte del agente), el **contrato v1 actualmente implementado en `feat/v1-controlled-writing`** adopta un paradigma de **coautoría estricta por turnos** (19 herramientas): el agente puede crear contenido o editar archivos únicamente bajo autorización humana explícita por fase (`PHASE_AUTHORIZED`), validación `expected_sha256`, ejecución en contenedores Docker efímeros (`--rm`) y Git lineal bajo confirmación.
 
 > **Estado:** Contrato **v1** implementado en `feat/v1-controlled-writing` (19 herramientas MCP y modelo de eventos SQLite *append-only*, sin archivo `.toml`). La sección `Contrato Histórico (v0)` se conserva como referencia de la evolución del proyecto.
 
@@ -96,7 +96,7 @@ SQLite conserva un **historial completo de eventos *append-only* sin almacenar c
 
 ## Catálogo de Herramientas MCP (16)
 
-> **Nota sobre niveles (`L0`/`L1`/`L2`):** los niveles de esta tabla corresponden a la clasificación de permisos de **v0**. En el **Contrato Objetivo v1**, la política efectiva de autoaprobación y confirmación pasa a regirse por la matriz explícita de `.agents/hooks.json` (sección 2 de v1).
+> **Nota sobre niveles (`L0`/`L1`/`L2`):** los niveles de esta tabla corresponden a la clasificación de permisos de **v0**. En el **Contrato v1**, la política efectiva de autoaprobación y confirmación pasa a regirse por la matriz explícita de `.agents/hooks.json` (sección 2 de v1).
 
 | Categoría | Herramienta | Nivel | Propósito |
 | :--- | :--- | :--- | :--- |
@@ -131,7 +131,7 @@ SQLite conserva un **historial completo de eventos *append-only* sin almacenar c
   - *Barrera técnica:* Antigravity exige confirmación con `force_ask` en `orchestrator_authorize_phase` (mostrando fase y archivos concretos) y el servidor Rust rechaza cualquier `fs_write`/`fs_edit` sin autorización válida para esa ruta, operación y fase.
 - **Objetivo:** eliminar la fricción de copiar/pegar manualmente código, `Dockerfile`, configuraciones y documentación sin ceder el control de los cambios ni saltar el ciclo TDD.
 
-### 2. Clasificación de herramientas y permisos (`.agents/hooks.json` objetivo en v1)
+### 2. Clasificación de herramientas y permisos (`.agents/hooks.json` en v1)
 Se elimina cualquier regla general tipo wildcard (`.*orq.*`) que autoapruebe todas las herramientas MCP. Cada operación se clasifica explícitamente:
 
 - **Autoaprobación explícita (`"allow"`, lista cerrada):**
