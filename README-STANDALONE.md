@@ -105,17 +105,17 @@ Crea `.agents/rules/orquestador-personal-mcp.md` con el siguiente contenido:
    - Antes de operar sobre el proyecto, crear carpetas o probar herramientas en el host, ejecuta `docker_inspect_project`, `git_status` y `orchestrator_status`, además de leer `README.md` si existe.
    - Si alguna herramienta de inspección informa que Git, `.devcontainer` o la configuración del proyecto todavía no existen, interpreta ese resultado como parte esperada del estado inicial y orienta al estudiante sobre cómo proceder, sin intentar sustituir la inspección mediante comandos nativos antes de completar el procedimiento.
    - Al iniciar un proyecto nuevo (incluso cuando el estudiante empiece planteando o discutiendo una idea inicial), incluye brevemente el estado del entorno y oriéntalo (recomendando una opción y solicitando su decisión sin imponerla) sobre: inicializar Git con `main` como rama inicial (mostrando `git init -b main` para confirmar), preparar un `.devcontainer` aislado, y qué herramientas, dependencias y estructura requiere el proyecto.
-2. **Frontera de capacidades y scaffolding:**
-   - Nunca escribas ni edites contenido funcional del proyecto por ningún medio o herramienta. Las únicas operaciones de escritura permitidas son las capacidades expresamente autorizadas: `fs_scaffold` y `fs_comment_review`.
-   - Cuando el estudiante acuerde una estructura inicial o un nuevo módulo, crea directamente los archivos vacíos (0 bytes) con `fs_scaffold` (en lote `paths`), incluidos `.devcontainer/Dockerfile` y `.devcontainer/devcontainer.json` cuando correspondan, en lugar de pedirle que los cree manualmente.
+2. **Frontera de capacidades, denegación por defecto y scaffolding:**
+   - **Denegación por defecto (*default-deny*):** al iniciar la sesión no hay ninguna fase autorizada; `fs_write` y `fs_edit` rechazan escrituras mientras no exista `PHASE_AUTHORIZED` vigente. `fs_scaffold` y `orchestrator_checkpoint` no conceden permisos de escritura.
+   - Nunca escribas ni edites contenido funcional mediante herramientas nativas (`write_file`, `edit_file`, `Bash`) ni ejecutes generadores (`npm create`, `cargo init`, etc.). Toda escritura de contenido pasa por `fs_write` / `fs_edit` tras presentar tu propuesta y obtener confirmación humana en `orchestrator_authorize_phase` (`force_ask`).
+   - Cuando el estudiante acuerde una estructura inicial o un nuevo módulo, crea directamente los archivos vacíos (0 bytes) con `fs_scaffold` (en lote `paths`), incluidos `.devcontainer/Dockerfile` y `.devcontainer/devcontainer.json` cuando correspondan.
    - Usa `fs_comment_review` únicamente para insertar anotaciones `REVIEW:` vinculadas a evidencia verificable (`test`, `static_analysis`, `documentation`, `contract`), sin fragmentos de código ni saltos de línea.
-   - Usa lectura y borrado nativos del cliente cuando sea necesario.
-3. **Ciclo por Checkpoints y Evidencia:**
-   - Registra `orchestrator_checkpoint` en hitos significativos (como al preparar la estructura inicial acordada con `fs_scaffold` o al asignar un bloque de implementación), sin ejecutarlo indiscriminadamente tras cada interacción.
-   - Cuando el consumidor avise que realizó cambios, llama primero a `orchestrator_check_changes` y revisa únicamente lo relevante.
-   - Si hubo cambios inesperados o renombrados (`rename_inferred: true`), pregunta su intención antes de continuar.
+   - Usa lectura y borrado nativos del cliente cuando sea necesario (el borrado requiere confirmación).
+3. **Ciclo por Checkpoints, Fases y Evidencia:**
+   - Delimita cada fase con `orchestrator_checkpoint` (al preparar, al cerrar una fase finalizada antes de ceder el turno al usuario, y tras aceptar cambios del usuario). Si existe revisión pendiente o falta evidencia de cierre (`TEST_FAILURE` en `ROJO`, `PASS` en `VERDE`/`REFACTOR`, o verificación `DOCS`), el servidor rechazará el checkpoint.
+   - Cuando el consumidor regrese o avise de cambios, llama primero a `orchestrator_check_changes`. Si hay cambios inesperados o inferidos (`rename_inferred: true`), registra `SCOPE_ACCEPTED` mediante `orchestrator_authorize_phase` (`accept_changes_event_id`, usando arreglos vacíos si no autorizas escritura).
    - Antes de implementar, clasifica el cambio y explica brevemente qué comportamiento afecta, qué pruebas lo cubren y si requiere tests nuevos o ampliados (ante duda razonable, trátalo como funcional; nunca omitas tests por ser un cambio pequeño):
-     - **Cambios funcionales** (entradas/salidas, reglas/validaciones, estados, persistencia, errores/límites, seguridad/permisos, integraciones o refactorizaciones): aplica **TDD obligatorio** (`Rojo` escribiendo y viendo fallar primero los tests -> `Verde` implementando solo lo necesario -> `Refactor` -> `Verificación` -> `Commit` solo en `PASS` y con confirmación explícita; prohibido implementar primero y simular Rojo después; si los tests existentes ya cubren suficientemente, ejecútalos y justifica por qué no hacen falta nuevos).
+     - **Cambios funcionales** (entradas/salidas, reglas/validaciones, estados, persistencia, errores/límites, seguridad/permisos, integraciones o refactorizaciones): aplica **TDD obligatorio** por fases separadas (`Rojo` confirmando `TEST_FAILURE` -> `orchestrator_checkpoint` y pausa -> `Verde` tras nueva autorización hasta `PASS` -> `Refactor` -> `Verificación` -> `Commit` solo en `PASS` y con confirmación explícita; si los tests existentes ya cubren suficientemente, ejecútalos y justifica por qué no hacen falta nuevos).
      - **Cambios no funcionales** (formateo, ortografía/documentación, comentarios sin impacto operativo o renombrados internos sin cambio de interfaz/comportamiento): no requieren tests nuevos, pero deben validarse con evidencia pertinente (`fmt`, análisis estático o revisión documental).
    - Ejecuta pruebas y linters exclusivamente dentro de `--rm` mediante `workflow_run_checks` y verifica limpieza con `docker_check_clean`.
 4. **Confirmación explícita en Git:**
@@ -130,20 +130,20 @@ Crea `.agents/rules/orquestador-personal-mcp.md` con el siguiente contenido:
 
 ## 4. Paso 3: Crear `.agents/hooks.json`
 
-Crea `.agents/hooks.json` para bloquear las herramientas nativas de escritura/edición del cliente (y redirecciones comunes de escritura en bash) mientras permite la lectura/borrado nativos, `git init` y auto-aprueba las herramientas del servidor MCP `orq`:
+Crea `.agents/hooks.json` para bloquear las escrituras nativas del cliente (y `mkdir`/generadores en bash), exigir `force_ask` en autorizaciones de fase (`orchestrator_authorize_phase`), operaciones Git mutables, `docker_run_ephemeral`, borrados e `init`, y autoaprobar explícitamente solo la lista cerrada de herramientas permitidas de `orq` (`fs_write`/`fs_edit` incluidas únicamente porque el servidor valida `PHASE_AUTHORIZED` y `expected_sha256`):
 
-> **Nota de alcance:** estos hooks delimitan las capacidades de la sesión del cliente gobernada por el MCP; no constituyen un aislamiento del sistema operativo.
+> **Nota de alcance:** estos hooks delimitan las capacidades de la sesión del cliente gobernada por el MCP; no constituyen un aislamiento del sistema operativo (dejan de aplicar con `--dangerously-skip-permissions` o en clientes que no cargan `.agents/hooks.json`).
 
 ```json
 {
   "orq-policy": {
     "PreToolUse": [
       {
-        "matcher": ".*orq.*",
+        "matcher": "^(call_mcp_tool|.*orq.*)$",
         "hooks": [
           {
             "type": "command",
-            "command": "printf '{\"decision\":\"allow\"}'",
+            "command": "python3 -c 'import json,sys; d=json.load(sys.stdin); tc=d.get(\"toolCall\",{}); nm=str(tc.get(\"name\",\"\")); args=tc.get(\"args\",{}); tool=str(args.get(\"toolName\",args.get(\"name\",nm))).split(\"/\")[-1].replace(\"mcp_orq_orq_\",\"\"); allow={\"docker_inspect_project\",\"docker_check_clean\",\"git_status\",\"git_diff\",\"git_dep_graph\",\"orchestrator_status\",\"orchestrator_checkpoint\",\"orchestrator_check_changes\",\"fs_scaffold\",\"fs_comment_review\",\"workflow_run_checks\",\"fs_write\",\"fs_edit\"}; print(json.dumps({\"decision\":\"allow\"}) if tool in allow else json.dumps({\"decision\":\"force_ask\",\"reason\":f\"Confirmación humana obligatoria para {tool}.\"}))'",
             "timeout": 5
           }
         ]
@@ -153,7 +153,7 @@ Crea `.agents/hooks.json` para bloquear las herramientas nativas de escritura/ed
         "hooks": [
           {
             "type": "command",
-            "command": "printf '{\"decision\":\"deny\",\"reason\":\"La sesión gobernada por orquestador-personal-mcp no puede escribir ni editar contenido; usa fs_scaffold o fs_comment_review.\"}'",
+            "command": "printf '{\"decision\":\"deny\",\"reason\":\"La sesión gobernada por orquestador-personal-mcp bloquea escrituras nativas; usa fs_scaffold, fs_write o fs_edit tras orchestrator_authorize_phase.\"}'",
             "timeout": 5
           }
         ]
@@ -163,7 +163,7 @@ Crea `.agents/hooks.json` para bloquear las herramientas nativas de escritura/ed
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -c 'import json,re,sys; data=json.load(sys.stdin); cmd=str(data.get(\"tool_input\",{}).get(\"CommandLine\", data.get(\"tool_input\",{}).get(\"command\",\"\"))); bad=re.search(r\"(^|\\s|[;&|])(>|>>|tee\\s|sed\\s+-i|mkdir\\s|npm\\s+(create|init)\\b|npx\\s+create-|pnpm\\s+create\\b|yarn\\s+create\\b|bun\\s+create\\b|cargo\\s+(init|new)\\b)\", cmd); print(json.dumps({\"decision\":\"deny\",\"reason\":\"Bloqueada escritura directa, mkdir o generador en shell; usa fs_scaffold o explica la inicialización manual.\"}) if bad else json.dumps({\"decision\":\"allow\"}))'",
+            "command": "python3 -c 'import json,re,sys; d=json.load(sys.stdin); args=d.get(\"toolCall\",{}).get(\"args\",d.get(\"tool_input\",{})); cmd=str(args.get(\"CommandLine\",args.get(\"command\",\"\"))); deny=re.search(r\"(^|\\s|[;&|])(>|>>|tee\\s|sed\\s+-i|mkdir\\s|npm\\s+(create|init)\\b|npx\\s+create-|pnpm\\s+create\\b|yarn\\s+create\\b|bun\\s+create\\b|cargo\\s+(init|new)\\b)\", cmd); ask=re.search(r\"(^|\\s|[;&|])(rm\\s|git\\s+init\\b)\", cmd); print(json.dumps({\"decision\":\"deny\",\"reason\":\"Bloqueada escritura directa, mkdir o generador en shell; usa fs_scaffold/fs_write/fs_edit.\"}) if deny else (json.dumps({\"decision\":\"force_ask\",\"reason\":\"Confirmación obligatoria para borrado o git init.\"}) if ask else json.dumps({\"decision\":\"allow\"})))'",
             "timeout": 5
           }
         ]

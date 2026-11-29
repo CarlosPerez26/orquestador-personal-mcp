@@ -343,7 +343,7 @@ fn validate_evidence_ref(
     }
 }
 
-fn atomic_write_file(
+pub(crate) fn atomic_write_file(
     target: &Path,
     bytes: &[u8],
     perms: &Permissions,

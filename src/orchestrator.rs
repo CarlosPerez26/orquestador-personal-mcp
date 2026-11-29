@@ -43,6 +43,7 @@ pub struct InferredRename {
 pub struct ChangesReport {
     pub checkpoint_event_id: i64,
     pub changes_event_id: i64,
+    pub examined_physical_fingerprint: String,
     pub modified_expected: Vec<String>,
     pub untouched_expected: Vec<String>,
     pub deleted_expected: Vec<String>,
@@ -51,6 +52,23 @@ pub struct ChangesReport {
     pub unexpected_modified: Vec<String>,
     pub deleted_unexpected: Vec<String>,
     pub untracked_created: Vec<String>,
+}
+
+/// Active phase write authorization projected from `PHASE_AUTHORIZED`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivePhaseAuthorization {
+    pub auth_id: i64,
+    pub checkpoint_event_id: i64,
+    pub phase: String,
+    pub allowed_files: Vec<String>,
+    pub allowed_ops: Vec<String>,
+}
+
+/// Result returned by `orchestrator_authorize_phase`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorizePhaseResult {
+    pub scope_accepted_event_id: Option<i64>,
+    pub phase_authorized: Option<ActivePhaseAuthorization>,
 }
 
 /// Open `REVIEW:` observation projected from `REVIEW_ADDED` / `REVIEW_RESOLVED` events.
@@ -84,6 +102,7 @@ pub struct OrchestratorStatus {
     pub current_functional_fingerprint: String,
     pub open_reviews: Vec<OpenReviewProjection>,
     pub latest_check: Option<LatestCheckProjection>,
+    pub active_phase_authorization: Option<ActivePhaseAuthorization>,
 }
 
 /// Creates a `CHECKPOINT_CREATED` event capturing intent, expected files, physical hashes, and functional fingerprint.
@@ -146,6 +165,18 @@ pub fn create_checkpoint(
 
     let snapshot = collect_physical_file_hashes(ctx.root())?;
     let functional_fingerprint = compute_functional_fingerprint(ctx, &[])?;
+    let events = store.list_events(ctx.workspace_id(), branch)?;
+
+    if let Some(active_auth) = active_phase_authorization_from_events(&events) {
+        validate_closing_checkpoint_preconditions(
+            &events,
+            &active_auth,
+            &snapshot,
+            &functional_fingerprint,
+        )?;
+    } else if let Some(reason) = pending_review_reason(&events, &snapshot) {
+        return Err(OrchestratorError::InvalidInput(reason));
+    }
 
     let payload = json!({
         "intent": intent_trimmed,
@@ -301,8 +332,11 @@ pub fn check_changes(
     deleted_unexpected.sort();
     untracked_created.sort();
 
+    let examined_physical_fingerprint = physical_snapshot_fingerprint(&curr_snapshot);
+
     let payload = json!({
         "checkpoint_event_id": checkpoint.id,
+        "examined_physical_fingerprint": examined_physical_fingerprint,
         "modified_expected": modified_expected,
         "untouched_expected": untouched_expected,
         "deleted_expected": deleted_expected,
@@ -323,6 +357,7 @@ pub fn check_changes(
     Ok(ChangesReport {
         checkpoint_event_id: checkpoint.id,
         changes_event_id: ev.id,
+        examined_physical_fingerprint,
         modified_expected,
         untouched_expected,
         deleted_expected,
@@ -386,9 +421,15 @@ pub fn project_status(
             EventKind::ChecksExecuted => {
                 latest_check_ev = Some(ev);
             }
-            EventKind::ChangesDetected | EventKind::ScopeAccepted | EventKind::CommitCreated => {}
+            EventKind::ChangesDetected
+            | EventKind::ScopeAccepted
+            | EventKind::CommitCreated
+            | EventKind::PhaseAuthorized
+            | EventKind::WriteApplied => {}
         }
     }
+
+    let active_phase_authorization = active_phase_authorization_from_events(&events);
 
     let latest_check = latest_check_ev.map(|ev| {
         let recorded_fp = ev
@@ -420,7 +461,450 @@ pub fn project_status(
         current_functional_fingerprint: current_fp,
         open_reviews: open_reviews_map.into_values().collect(),
         latest_check,
+        active_phase_authorization,
     })
+}
+
+/// Authorizes a bounded phase (`PHASE_AUTHORIZED`) and/or records explicit `SCOPE_ACCEPTED` from `CHANGES_DETECTED`.
+pub fn authorize_phase(
+    ctx: &WorkspaceContext,
+    store: &mut EventStore,
+    branch: &str,
+    phase: &str,
+    allowed_files: &[String],
+    allowed_ops: &[String],
+    accept_changes_event_id: Option<i64>,
+) -> Result<AuthorizePhaseResult, OrchestratorError> {
+    if !matches!(
+        phase,
+        "PREPARACION" | "ROJO" | "VERDE" | "REFACTOR" | "DOCS"
+    ) {
+        return Err(OrchestratorError::InvalidInput(format!(
+            "invalid phase '{phase}'; expected PREPARACION, ROJO, VERDE, REFACTOR, or DOCS"
+        )));
+    }
+
+    let mut norm_files = Vec::with_capacity(allowed_files.len());
+    let mut seen_files = HashSet::new();
+    for raw in allowed_files {
+        let abs = ctx.resolve_relative_path(raw)?;
+        let rel = abs
+            .strip_prefix(ctx.root())
+            .map_err(|e| OrchestratorError::InvalidInput(e.to_string()))?;
+        let norm = normalize_path_str(rel);
+        if !seen_files.insert(norm.clone()) {
+            return Err(OrchestratorError::InvalidInput(format!(
+                "duplicate allowed_files path: {raw}"
+            )));
+        }
+        norm_files.push(norm);
+    }
+
+    let mut norm_ops = Vec::with_capacity(allowed_ops.len());
+    let mut seen_ops = HashSet::new();
+    for op in allowed_ops {
+        if !matches!(op.as_str(), "write" | "edit") {
+            return Err(OrchestratorError::InvalidInput(format!(
+                "invalid allowed_ops entry '{op}'; expected 'write' or 'edit'"
+            )));
+        }
+        if seen_ops.insert(op.clone()) {
+            norm_ops.push(op.clone());
+        }
+    }
+
+    let curr_snapshot = collect_physical_file_hashes(ctx.root())?;
+    let curr_phys_fp = physical_snapshot_fingerprint(&curr_snapshot);
+    let mut events = store.list_events(ctx.workspace_id(), branch)?;
+
+    let mut scope_accepted_event_id = None;
+    if let Some(cid) = accept_changes_event_id {
+        let latest_changes = events
+            .iter()
+            .rev()
+            .find(|ev| ev.event_kind == EventKind::ChangesDetected)
+            .ok_or_else(|| {
+                OrchestratorError::InvalidInput(
+                    "no CHANGES_DETECTED event exists to accept".to_string(),
+                )
+            })?;
+        if latest_changes.id != cid {
+            return Err(OrchestratorError::InvalidInput(format!(
+                "accept_changes_event_id {cid} is not the latest CHANGES_DETECTED ({})",
+                latest_changes.id
+            )));
+        }
+        let examined_fp = latest_changes
+            .payload
+            .get("examined_physical_fingerprint")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if examined_fp != curr_phys_fp {
+            return Err(OrchestratorError::InvalidInput(
+                "workspace physical state changed since CHANGES_DETECTED; run orchestrator_check_changes again".to_string(),
+            ));
+        }
+
+        let scope_ev = store.append_event(
+            ctx.workspace_id(),
+            branch,
+            EventKind::ScopeAccepted,
+            &json!({
+                "changes_event_id": cid,
+                "examined_physical_fingerprint": curr_phys_fp,
+            }),
+        )?;
+        scope_accepted_event_id = Some(scope_ev.id);
+        events.push(scope_ev);
+    }
+
+    if norm_files.is_empty() && norm_ops.is_empty() {
+        if scope_accepted_event_id.is_none() {
+            return Err(OrchestratorError::InvalidInput(
+                "allowed_files and allowed_ops cannot both be empty unless accept_changes_event_id is provided".to_string(),
+            ));
+        }
+        return Ok(AuthorizePhaseResult {
+            scope_accepted_event_id,
+            phase_authorized: None,
+        });
+    }
+
+    if norm_files.is_empty() || norm_ops.is_empty() {
+        return Err(OrchestratorError::InvalidInput(
+            "both allowed_files and allowed_ops must be non-empty to authorize writes".to_string(),
+        ));
+    }
+
+    let checkpoint = events
+        .iter()
+        .rev()
+        .find(|ev| ev.event_kind == EventKind::CheckpointCreated)
+        .ok_or_else(|| {
+            OrchestratorError::InvalidInput(
+                "no CHECKPOINT_CREATED exists; create a checkpoint before authorizing a phase"
+                    .to_string(),
+            )
+        })?;
+    let checkpoint_id = checkpoint.id;
+
+    if let Some(reason) = pending_review_reason(&events, &curr_snapshot) {
+        return Err(OrchestratorError::InvalidInput(reason));
+    }
+
+    let auth_ev = store.append_event(
+        ctx.workspace_id(),
+        branch,
+        EventKind::PhaseAuthorized,
+        &json!({
+            "checkpoint_event_id": checkpoint_id,
+            "phase": phase,
+            "allowed_files": norm_files,
+            "allowed_ops": norm_ops,
+        }),
+    )?;
+
+    Ok(AuthorizePhaseResult {
+        scope_accepted_event_id,
+        phase_authorized: Some(ActivePhaseAuthorization {
+            auth_id: auth_ev.id,
+            checkpoint_event_id: checkpoint_id,
+            phase: phase.to_string(),
+            allowed_files: norm_files,
+            allowed_ops: norm_ops,
+        }),
+    })
+}
+
+pub(crate) fn active_phase_authorization_from_events(
+    events: &[EventRecord],
+) -> Option<ActivePhaseAuthorization> {
+    let latest_cp_id = events
+        .iter()
+        .rev()
+        .find(|ev| ev.event_kind == EventKind::CheckpointCreated)
+        .map(|ev| ev.id)
+        .unwrap_or(0);
+    let latest_commit_id = events
+        .iter()
+        .rev()
+        .find(|ev| ev.event_kind == EventKind::CommitCreated)
+        .map(|ev| ev.id)
+        .unwrap_or(0);
+    let boundary = latest_cp_id.max(latest_commit_id);
+
+    let auth_ev = events
+        .iter()
+        .rev()
+        .find(|ev| ev.event_kind == EventKind::PhaseAuthorized && ev.id > boundary)?;
+
+    Some(ActivePhaseAuthorization {
+        auth_id: auth_ev.id,
+        checkpoint_event_id: auth_ev
+            .payload
+            .get("checkpoint_event_id")
+            .and_then(Value::as_i64)?,
+        phase: auth_ev.payload.get("phase")?.as_str()?.to_string(),
+        allowed_files: serde_json::from_value(auth_ev.payload.get("allowed_files")?.clone())
+            .ok()?,
+        allowed_ops: serde_json::from_value(auth_ev.payload.get("allowed_ops")?.clone()).ok()?,
+    })
+}
+
+pub(crate) fn physical_snapshot_fingerprint(snapshot: &BTreeMap<String, String>) -> String {
+    let mut buf = Vec::new();
+    for (path, hash) in snapshot {
+        buf.extend_from_slice(path.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(hash.as_bytes());
+        buf.push(b'\n');
+    }
+    sha256_bytes(&buf)
+}
+
+fn expected_snapshot_after_writes(
+    checkpoint: &EventRecord,
+    events: &[EventRecord],
+) -> Option<BTreeMap<String, String>> {
+    let mut snap: BTreeMap<String, String> =
+        serde_json::from_value(checkpoint.payload.get("snapshot")?.clone()).ok()?;
+    for ev in events {
+        if ev.id > checkpoint.id && ev.event_kind == EventKind::WriteApplied {
+            if let (Some(path), Some(sha_after)) = (
+                ev.payload.get("path").and_then(Value::as_str),
+                ev.payload.get("sha256_after").and_then(Value::as_str),
+            ) {
+                snap.insert(path.to_string(), sha_after.to_string());
+            }
+        }
+    }
+    Some(snap)
+}
+
+fn changes_event_requires_scope_acceptance(ev: &EventRecord) -> bool {
+    let has_non_empty_array = |key: &str| -> bool {
+        ev.payload
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    };
+    has_non_empty_array("unexpected_modified")
+        || has_non_empty_array("deleted_unexpected")
+        || has_non_empty_array("untracked_created")
+        || has_non_empty_array("renamed_unexpected")
+        || has_non_empty_array("renamed_expected")
+}
+
+fn pending_review_reason(
+    events: &[EventRecord],
+    curr_snapshot: &BTreeMap<String, String>,
+) -> Option<String> {
+    let cp = events
+        .iter()
+        .rev()
+        .find(|ev| ev.event_kind == EventKind::CheckpointCreated)?;
+    let expected = expected_snapshot_after_writes(cp, events)?;
+    let curr_phys_fp = physical_snapshot_fingerprint(curr_snapshot);
+
+    let latest_changes = events
+        .iter()
+        .rev()
+        .find(|ev| ev.event_kind == EventKind::ChangesDetected && ev.id > cp.id);
+
+    if curr_snapshot != &expected {
+        let Some(changes_ev) = latest_changes else {
+            return Some(
+                "pending review: workspace changed since last checkpoint; run orchestrator_check_changes first".to_string(),
+            );
+        };
+        let examined_fp = changes_ev
+            .payload
+            .get("examined_physical_fingerprint")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if examined_fp != curr_phys_fp {
+            return Some(
+                "pending review: workspace changed after latest CHANGES_DETECTED; run orchestrator_check_changes first".to_string(),
+            );
+        }
+        if changes_event_requires_scope_acceptance(changes_ev) {
+            let scope_ok = events.iter().rev().any(|ev| {
+                ev.id > changes_ev.id
+                    && ev.event_kind == EventKind::ScopeAccepted
+                    && ev.payload.get("changes_event_id").and_then(Value::as_i64)
+                        == Some(changes_ev.id)
+                    && ev
+                        .payload
+                        .get("examined_physical_fingerprint")
+                        .and_then(Value::as_str)
+                        == Some(curr_phys_fp.as_str())
+            });
+            if !scope_ok {
+                return Some(
+                    "pending review: unexpected or inferred changes require SCOPE_ACCEPTED via orchestrator_authorize_phase".to_string(),
+                );
+            }
+        }
+    } else if let Some(changes_ev) = latest_changes {
+        if changes_ev
+            .payload
+            .get("examined_physical_fingerprint")
+            .and_then(Value::as_str)
+            == Some(curr_phys_fp.as_str())
+            && changes_event_requires_scope_acceptance(changes_ev)
+        {
+            let scope_ok = events.iter().rev().any(|ev| {
+                ev.id > changes_ev.id
+                    && ev.event_kind == EventKind::ScopeAccepted
+                    && ev.payload.get("changes_event_id").and_then(Value::as_i64)
+                        == Some(changes_ev.id)
+            });
+            if !scope_ok {
+                return Some(
+                    "pending review: unexpected or inferred changes require SCOPE_ACCEPTED via orchestrator_authorize_phase".to_string(),
+                );
+            }
+        }
+    }
+
+    None
+}
+
+fn validate_closing_checkpoint_preconditions(
+    events: &[EventRecord],
+    auth: &ActivePhaseAuthorization,
+    curr_snapshot: &BTreeMap<String, String>,
+    curr_functional_fp: &str,
+) -> Result<(), OrchestratorError> {
+    let cp = events
+        .iter()
+        .rev()
+        .find(|ev| ev.id == auth.checkpoint_event_id)
+        .ok_or_else(|| {
+            OrchestratorError::InvalidInput("authorized checkpoint not found".to_string())
+        })?;
+    let expected = expected_snapshot_after_writes(cp, events).ok_or_else(|| {
+        OrchestratorError::InvalidInput("checkpoint event missing valid snapshot".to_string())
+    })?;
+    if curr_snapshot != &expected {
+        return Err(OrchestratorError::InvalidInput(
+            "workspace has unreviewed physical changes outside WRITE_APPLIED; run orchestrator_check_changes before closing phase".to_string(),
+        ));
+    }
+
+    let phase_writes: Vec<&EventRecord> = events
+        .iter()
+        .filter(|ev| ev.id > auth.auth_id && ev.event_kind == EventKind::WriteApplied)
+        .collect();
+    let last_write_id = phase_writes.last().map(|ev| ev.id).unwrap_or(auth.auth_id);
+
+    let latest_check = events
+        .iter()
+        .rev()
+        .find(|ev| ev.id > last_write_id && ev.event_kind == EventKind::ChecksExecuted);
+
+    match auth.phase.as_str() {
+        "ROJO" => {
+            let check = latest_check.ok_or_else(|| {
+                OrchestratorError::InvalidInput(
+                    "cannot close ROJO phase without CHECKS_EXECUTED after latest write"
+                        .to_string(),
+                )
+            })?;
+            let rk = check
+                .payload
+                .get("result_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let fp = check
+                .payload
+                .get("functional_fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if rk != "TEST_FAILURE" || fp != curr_functional_fp {
+                return Err(OrchestratorError::InvalidInput(format!(
+                    "ROJO phase requires CHECKS_EXECUTED with TEST_FAILURE on current functional fingerprint (got {rk})"
+                )));
+            }
+        }
+        "VERDE" | "REFACTOR" => {
+            let check = latest_check.ok_or_else(|| {
+                OrchestratorError::InvalidInput(format!(
+                    "cannot close {} phase without CHECKS_EXECUTED after latest write",
+                    auth.phase
+                ))
+            })?;
+            let rk = check
+                .payload
+                .get("result_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let fp = check
+                .payload
+                .get("functional_fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if rk != "PASS" || fp != curr_functional_fp {
+                return Err(OrchestratorError::InvalidInput(format!(
+                    "{} phase requires CHECKS_EXECUTED with PASS on current functional fingerprint (got {rk})",
+                    auth.phase
+                )));
+            }
+        }
+        "DOCS" => {
+            for ev in &phase_writes {
+                let path = ev.payload.get("path").and_then(Value::as_str).unwrap_or("");
+                let op = ev.payload.get("op").and_then(Value::as_str).unwrap_or("");
+                let sha_after = ev
+                    .payload
+                    .get("sha256_after")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let op_short = match op {
+                    "fs_write" => "write",
+                    "fs_edit" => "edit",
+                    other => other,
+                };
+                if !auth.allowed_files.iter().any(|p| p == path)
+                    || !auth.allowed_ops.iter().any(|o| o == op_short)
+                {
+                    return Err(OrchestratorError::InvalidInput(format!(
+                        "DOCS write ({op} on {path}) outside authorized scope"
+                    )));
+                }
+                if curr_snapshot.get(path).map(String::as_str) != Some(sha_after) {
+                    return Err(OrchestratorError::InvalidInput(format!(
+                        "DOCS file '{path}' no longer matches WRITE_APPLIED sha256_after"
+                    )));
+                }
+            }
+            if let Some(check) = latest_check {
+                let rk = check
+                    .payload
+                    .get("result_kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let fp = check
+                    .payload
+                    .get("functional_fingerprint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if rk != "PASS" || fp != curr_functional_fp {
+                    return Err(OrchestratorError::InvalidInput(format!(
+                        "DOCS phase check must be PASS on current functional fingerprint (got {rk})"
+                    )));
+                }
+            }
+        }
+        "PREPARACION" if !phase_writes.is_empty() => {
+            return Err(OrchestratorError::InvalidInput(
+                "PREPARACION phase cannot contain WRITE_APPLIED events".to_string(),
+            ));
+        }
+        _ => {}
+    }
+
+    Ok(())
 }
 
 fn collect_physical_file_hashes(

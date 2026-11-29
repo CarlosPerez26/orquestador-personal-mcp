@@ -1,3 +1,4 @@
+pub mod controlled_write;
 pub mod db;
 pub mod docker_ops;
 pub mod error;

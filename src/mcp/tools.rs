@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::controlled_write::{controlled_edit, controlled_write, EditPatchInput};
 use crate::db::EventStore;
 use crate::docker_ops::{
     check_clean, inspect_project, resolve_docker_workspace, run_ephemeral, DockerRunRequest,
@@ -13,7 +14,9 @@ use crate::fs_scaffold::scaffold_empty_files;
 use crate::git_ops::{
     git_branch_new, git_commit, git_dep_graph, git_diff, git_merge_ff, git_rebase_main, git_status,
 };
-use crate::orchestrator::{check_changes, create_checkpoint, project_status, ExpectedFileInput};
+use crate::orchestrator::{
+    authorize_phase, check_changes, create_checkpoint, project_status, ExpectedFileInput,
+};
 use crate::workflow_ops::run_checks;
 use crate::workspace::WorkspaceContext;
 
@@ -58,6 +61,73 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     }
                 },
                 "required": ["workspace_path", "paths"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "fs_write",
+            description: "Escribe o reemplaza contenido en una ruta autorizada dentro de PHASE_AUTHORIZED vigente, validando expected_sha256 (null si no existe, SHA-256 vacío si es 0 bytes) y registrando WRITE_APPLIED en SQLite.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string", "minLength": 1 },
+                    "content": { "type": "string" },
+                    "expected_sha256": { "type": ["string", "null"] }
+                },
+                "required": ["workspace_path", "path", "content", "expected_sha256"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "fs_edit",
+            description: "Aplica reemplazos únicos acotados sobre un archivo existente autorizado en PHASE_AUTHORIZED vigente, validando expected_sha256 y registrando WRITE_APPLIED en SQLite.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string", "minLength": 1 },
+                    "expected_sha256": { "type": "string", "minLength": 1 },
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_text": { "type": "string", "minLength": 1 },
+                                "new_text": { "type": "string" }
+                            },
+                            "required": ["old_text", "new_text"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["workspace_path", "path", "expected_sha256", "edits"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "orchestrator_authorize_phase",
+            description: "Registra PHASE_AUTHORIZED bajo confirmación humana para una fase y archivos/operaciones explícitas, u opcionalmente solo SCOPE_ACCEPTED con accept_changes_event_id y arreglos vacíos.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace_path": { "type": "string", "minLength": 1 },
+                    "phase": {
+                        "type": "string",
+                        "enum": ["PREPARACION", "ROJO", "VERDE", "REFACTOR", "DOCS"]
+                    },
+                    "allowed_files": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 }
+                    },
+                    "allowed_ops": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["write", "edit"] }
+                    },
+                    "accept_changes_event_id": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["workspace_path", "phase", "allowed_files", "allowed_ops"],
                 "additionalProperties": false
             }),
         },
@@ -357,7 +427,12 @@ pub fn call_tool(
 ) -> Result<Value, ToolCallError> {
     match name {
         "fs_scaffold" => call_fs_scaffold(args, allowed_roots),
+        "fs_write" => call_fs_write(args, allowed_roots, store, branch),
+        "fs_edit" => call_fs_edit(args, allowed_roots, store, branch),
         "fs_comment_review" => call_fs_comment_review(args, allowed_roots, store, branch),
+        "orchestrator_authorize_phase" => {
+            call_orchestrator_authorize_phase(args, allowed_roots, store, branch)
+        }
         "orchestrator_checkpoint" => {
             call_orchestrator_checkpoint(args, allowed_roots, store, branch)
         }
@@ -973,4 +1048,197 @@ fn require_non_empty_str<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolCallError::InvalidParams(format!("{field} must be a non-empty string")))
+}
+
+fn call_fs_write(
+    args: &Value,
+    allowed_roots: &[PathBuf],
+    store: &mut EventStore,
+    branch: &str,
+) -> Result<Value, ToolCallError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolCallError::InvalidParams("arguments must be a JSON object".into()))?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "workspace_path" | "path" | "content" | "expected_sha256"
+        ) {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument: {key}"
+            )));
+        }
+    }
+    let workspace_path = require_non_empty_str(obj.get("workspace_path"), "workspace_path")?;
+    let path = require_non_empty_str(obj.get("path"), "path")?;
+    let content = obj
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolCallError::InvalidParams("content must be a string".into()))?;
+    let expected_sha256 = match obj.get("expected_sha256") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(ToolCallError::InvalidParams(
+                    "expected_sha256 cannot be empty string; use null for missing file".into(),
+                ));
+            }
+            Some(trimmed)
+        }
+        _ => {
+            return Err(ToolCallError::InvalidParams(
+                "expected_sha256 must be a string or null".into(),
+            ));
+        }
+    };
+
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let res = controlled_write(&ctx, store, branch, path, content, expected_sha256)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    serde_json::to_value(res).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_fs_edit(
+    args: &Value,
+    allowed_roots: &[PathBuf],
+    store: &mut EventStore,
+    branch: &str,
+) -> Result<Value, ToolCallError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolCallError::InvalidParams("arguments must be a JSON object".into()))?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "workspace_path" | "path" | "expected_sha256" | "edits"
+        ) {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument: {key}"
+            )));
+        }
+    }
+    let workspace_path = require_non_empty_str(obj.get("workspace_path"), "workspace_path")?;
+    let path = require_non_empty_str(obj.get("path"), "path")?;
+    let expected_sha256 = require_non_empty_str(obj.get("expected_sha256"), "expected_sha256")?;
+    let edits_val = obj
+        .get("edits")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| ToolCallError::InvalidParams("edits must be a non-empty array".into()))?;
+    let mut edits = Vec::with_capacity(edits_val.len());
+    for item in edits_val {
+        let eobj = item.as_object().ok_or_else(|| {
+            ToolCallError::InvalidParams("each edit entry must be an object".into())
+        })?;
+        for key in eobj.keys() {
+            if !matches!(key.as_str(), "old_text" | "new_text") {
+                return Err(ToolCallError::InvalidParams(format!(
+                    "unknown argument in edits: {key}"
+                )));
+            }
+        }
+        let old_text = eobj
+            .get("old_text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolCallError::InvalidParams("old_text must be a non-empty string".into())
+            })?
+            .to_string();
+        let new_text = eobj
+            .get("new_text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolCallError::InvalidParams("new_text must be a string".into()))?
+            .to_string();
+        edits.push(EditPatchInput { old_text, new_text });
+    }
+
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let res = controlled_edit(&ctx, store, branch, path, expected_sha256, &edits)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    serde_json::to_value(res).map_err(|e| ToolCallError::Execution(e.to_string()))
+}
+
+fn call_orchestrator_authorize_phase(
+    args: &Value,
+    allowed_roots: &[PathBuf],
+    store: &mut EventStore,
+    branch: &str,
+) -> Result<Value, ToolCallError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolCallError::InvalidParams("arguments must be a JSON object".into()))?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "workspace_path"
+                | "phase"
+                | "allowed_files"
+                | "allowed_ops"
+                | "accept_changes_event_id"
+        ) {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument: {key}"
+            )));
+        }
+    }
+    let workspace_path = require_non_empty_str(obj.get("workspace_path"), "workspace_path")?;
+    let phase = require_non_empty_str(obj.get("phase"), "phase")?;
+    let files_arr = obj
+        .get("allowed_files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolCallError::InvalidParams("allowed_files must be an array".into()))?;
+    let mut allowed_files = Vec::with_capacity(files_arr.len());
+    for v in files_arr {
+        let s = v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolCallError::InvalidParams(
+                    "allowed_files entries must be non-empty strings".into(),
+                )
+            })?;
+        allowed_files.push(s.to_string());
+    }
+    let ops_arr = obj
+        .get("allowed_ops")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolCallError::InvalidParams("allowed_ops must be an array".into()))?;
+    let mut allowed_ops = Vec::with_capacity(ops_arr.len());
+    for v in ops_arr {
+        let s = v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolCallError::InvalidParams("allowed_ops entries must be non-empty strings".into())
+            })?;
+        allowed_ops.push(s.to_string());
+    }
+    let accept_changes_event_id = match obj.get("accept_changes_event_id") {
+        None => None,
+        Some(v) => Some(v.as_i64().filter(|n| *n >= 1).ok_or_else(|| {
+            ToolCallError::InvalidParams(
+                "accept_changes_event_id must be a positive integer".into(),
+            )
+        })?),
+    };
+
+    let ctx = WorkspaceContext::new(Path::new(workspace_path), allowed_roots)
+        .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    let res = authorize_phase(
+        &ctx,
+        store,
+        branch,
+        phase,
+        &allowed_files,
+        &allowed_ops,
+        accept_changes_event_id,
+    )
+    .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+    serde_json::to_value(res).map_err(|e| ToolCallError::Execution(e.to_string()))
 }

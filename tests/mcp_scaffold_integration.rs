@@ -92,7 +92,7 @@ fn initialize_and_tools_list_expose_strict_fs_scaffold() {
     }
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 19);
     assert!(tools
         .iter()
         .all(|t| t["inputSchema"]["additionalProperties"] == false));
@@ -300,7 +300,7 @@ fn enforces_initialization_and_jsonrpc_validation() {
     assert_eq!(responses[7]["id"], 5);
     assert_eq!(
         responses[7]["result"]["tools"].as_array().unwrap().len(),
-        16
+        19
     );
 }
 

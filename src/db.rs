@@ -18,6 +18,8 @@ pub enum EventKind {
     ChecksExecuted,
     ScopeAccepted,
     CommitCreated,
+    PhaseAuthorized,
+    WriteApplied,
 }
 
 impl EventKind {
@@ -30,6 +32,8 @@ impl EventKind {
             Self::ChecksExecuted => "CHECKS_EXECUTED",
             Self::ScopeAccepted => "SCOPE_ACCEPTED",
             Self::CommitCreated => "COMMIT_CREATED",
+            Self::PhaseAuthorized => "PHASE_AUTHORIZED",
+            Self::WriteApplied => "WRITE_APPLIED",
         }
     }
 
@@ -42,6 +46,8 @@ impl EventKind {
             "CHECKS_EXECUTED" => Ok(Self::ChecksExecuted),
             "SCOPE_ACCEPTED" => Ok(Self::ScopeAccepted),
             "COMMIT_CREATED" => Ok(Self::CommitCreated),
+            "PHASE_AUTHORIZED" => Ok(Self::PhaseAuthorized),
+            "WRITE_APPLIED" => Ok(Self::WriteApplied),
             _ => Err(OrchestratorError::InvalidInput(format!(
                 "unknown event kind: {s}"
             ))),
