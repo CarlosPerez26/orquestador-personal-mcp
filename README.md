@@ -2,7 +2,7 @@
 
 Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo asistido por IA, pensado como guía práctica para programadores novatos: **el agente gobernado por el orquestador no puede escribir ni editar contenido funcional del proyecto en el host**. Únicamente crea archivos en blanco mediante *scaffolding*, inserta anotaciones `REVIEW:` vinculadas a evidencia verificable, explica qué implementar y por qué, y ejecuta validaciones en contenedores Docker `--rm` y Git, dejando al consumidor la libertad de decidir quién escribe el código y con qué herramienta.
 
-> **Estado:** Contrato v0, catálogo de 16 herramientas y modelo de eventos SQLite *append-only* definidos (sin archivo `.toml` en v0).
+> **Estado:** Contrato **v0** implementado y disponible (16 herramientas MCP y modelo de eventos SQLite *append-only*, sin archivo `.toml`). El **Contrato Objetivo v1 (Coautoría Estricta por Turnos)** está documentado más abajo como especificación de diseño, pendiente de implementación en una rama posterior (`feat/v1-controlled-writing`).
 
 ---
 
@@ -114,6 +114,68 @@ SQLite conserva un **historial completo de eventos *append-only* sin almacenar c
 | Orquestación | `orchestrator_checkpoint` | L2 | Emite `CHECKPOINT_CREATED` con intención, archivos esperados y hashes físicos SHA-256. |
 | Orquestación | `orchestrator_check_changes` | L0 | Compara disco vs. último checkpoint (`modified`, `untouched`, `deleted`, `renamed_*`, `unexpected`, `untracked`). |
 | Verificación | `workflow_run_checks` | L1/L2 | Ejecuta comandos/argumentos exactos autorizados por ecosistema en `--rm` y registra `functional_fingerprint`. |
+
+---
+
+## Contrato Objetivo v1: Coautoría Estricta por Turnos *(Diseño / Pendiente de Implementación)*
+
+> **Alcance de esta sección:** define el contrato objetivo para **v1**, aún **no implementado** en el binario actual (v0). Su implementación se realizará en una rama dedicada (`feat/v1-controlled-writing`) conservando intactos Rust + SQLite *append-only*, Docker `--rm`, `functional_fingerprint`, huella física por archivo y Git lineal.
+
+### 1. Filosofía de operación y único modo
+- **Un único modo de operación:** no se separa entre modo estudiante y modo coautor. El agente mantiene autonomía para inspeccionar, preparar estructura vacía, revisar y verificar, pero toda modificación de contenido funcional queda sujeta a autorización humana por fase y pausas obligatorias entre turnos.
+- **Objetivo:** eliminar la fricción de copiar/pegar manualmente código, `Dockerfile`, configuraciones y documentación sin ceder el control de los cambios ni saltar el ciclo TDD.
+
+### 2. Clasificación de herramientas y permisos (`.agents/hooks.json`)
+Se elimina cualquier regla general tipo wildcard (`.*orq.*`) que autoapruebe todas las herramientas MCP. Cada operación se clasifica explícitamente:
+
+- **Autoaprobación explícita (`"allow"`, lista cerrada):**
+  - MCP: `docker_inspect_project`, `docker_check_clean`, `git_status`, `git_diff`, `git_dep_graph`, `orchestrator_status`, `orchestrator_checkpoint`, `orchestrator_check_changes`, `fs_scaffold`, `fs_comment_review`, `workflow_run_checks`.
+  - Nativas: lectura de archivos (`read_file` / `Read`) y comandos `run_command` / `Bash` de solo inspección/lectura.
+- **Confirmación humana obligatoria (`"force_ask"`):**
+  - MCP: `orchestrator_authorize_phase` (autorización humana de fase y archivos), `git_branch_new`, `git_commit`, `git_rebase_main`, `git_merge_ff`, `docker_run_ephemeral`.
+  - Nativas: eliminación de archivos y comandos de inicialización Git (`git init -b main`).
+- **Bloqueadas (`"deny"`):**
+  - Nativas: `write_file`, `edit_file`, `replace_file_content`, `multi_replace_file_content`, `Write`, `Edit`, `MultiEdit`.
+  - `Bash`: redirecciones/escrituras directas (`>`, `>>`, `tee`, `sed -i`), `mkdir` y generadores de proyecto (`npm create/init`, `npx create-`, `pnpm/yarn/bun create`, `cargo init/new`).
+
+> **Dependencia de `force_ask`:** en Antigravity CLI, `"force_ask"` en `PreToolUse` ignora la caché *"Always Allow"* y exige confirmación en cada invocación. Sin embargo, depende del cliente: deja de aplicar si `agy` se ejecuta con `--dangerously-skip-permissions` o en clientes que no cargan `.agents/hooks.json` (como Cursor IDE u OpenCode, que requieren configurar políticas equivalentes propias).
+
+### 3. Flujo de trabajo por fases y relación con TDD
+1. **PREPARACIÓN:** inspección obligatoria (`docker_inspect_project`, `git_status`, `orchestrator_status`, `README.md`), clasificación previa (**funcional** vs. **no funcional**; duda razonable = funcional), `fs_scaffold` para archivos nuevos vacíos y `orchestrator_checkpoint`. Sin escritura de contenido funcional.
+2. **TDD ROJO** *(solo cambios funcionales)*: tras autorización humana (`PHASE_AUTHORIZED`), el agente escribe/edita únicamente tests y stubs mínimos necesarios para compilar y demostrar el fallo. Ejecuta `workflow_run_checks` y confirma `TEST_FAILURE` identificando el test que falló y por qué corresponde al comportamiento esperado (un `BUILD_FAILURE` genérico no basta para demostrar Rojo). **Pausa obligatoria.**
+3. **REVISIÓN DEL USUARIO:** el usuario revisa o edita manualmente. Al regresar, el agente ejecuta obligatoriamente `orchestrator_check_changes` antes de continuar.
+4. **TDD VERDE** *(cambios funcionales)*: tras nueva autorización humana para `VERDE`, el agente implementa únicamente lo necesario en los archivos de implementación autorizados (sin alterar tests para ocultar un fallo) y verifica `PASS` con `workflow_run_checks`. **Pausa obligatoria.**
+5. **REFACTOR / DOCS:** cuando corresponda refactorizar conservando comportamiento (bajo nueva autorización de fase y re-verificación `PASS`), o aplicar cambios **no funcionales** validados con formato, análisis estático o revisión documental.
+6. **CIERRE:** verificación final, revisión del usuario y `git_commit` tras confirmación explícita con comando exacto.
+
+### 4. Escritura controlada y responsabilidades (`fs_write`, `fs_edit`, `fs_comment_review`)
+- **`fs_write` (nueva en v1):** crea contenido en un archivo nuevo o reemplaza el contenido completo de un archivo autorizado.
+- **`fs_edit` (nueva en v1):** aplica ediciones acotadas sobre un archivo existente (coincidencia única del fragmento base), sin reescribir archivos completos innecesariamente.
+- **`fs_comment_review` (conservada de v0):** señala discrepancias o hallazgos mediante anotaciones `REVIEW:` vinculadas a evidencia verificable sin modificar unilateralmente el código funcional (especialmente útil sobre código editado por el usuario o fuera del alcance autorizado de la fase).
+- **Protección de rutas y huellas:** ambas herramientas nuevas reutilizan `WorkspaceContext` (`--allowed-root`, rutas relativas, bloqueo de `.git/` y `.env*`, rechazo de *symlinks* mediante `symlink_metadata()`), escriben mediante archivo temporal en el mismo directorio y reemplazo tras reverificar la huella.
+- **Distinción en `expected_sha256`:**
+  - **Archivo inexistente:** exige `expected_sha256: null` (falla si el archivo ya existe en disco).
+  - **Archivo existente vacío (`0` bytes, p. ej. tras `fs_scaffold`):** exige el SHA-256 explícito del contenido vacío (`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`), distinto de `null`.
+  - **Archivo existente con contenido:** exige el SHA-256 actual leído antes de editar; si cambió en disco tras la lectura (p. ej. por edición manual del usuario), rechaza la operación.
+
+### 5. Autorización por fase y nuevos eventos SQLite
+- **`PHASE_AUTHORIZED`:** registra `{ auth_id, checkpoint_event_id, phase, allowed_files, allowed_ops }`.
+  - **Sin `max_writes`:** no se añade un contador numérico artificial; el alcance queda acotado por `(checkpoint_event_id, phase, allowed_files, allowed_ops)`.
+  - **Consumo, invalidación y renovación:** una autorización permite operar sobre todos los archivos listados en `allowed_files` dentro de esa fase sin pedir confirmación por cada archivo individual. Se **invalida** automáticamente al registrarse un nuevo `CHECKPOINT_CREATED`, al emitirse otra `PHASE_AUTHORIZED` o al detectarse cambios externos en `orchestrator_check_changes`; una autorización de `ROJO` nunca habilita escribir en `VERDE`. Solo se **renueva** mediante una nueva autorización humana explícita.
+- **`WRITE_APPLIED`:** registra `{ auth_id, phase, op, path, sha256_before, sha256_after }`.
+  - **Fallo entre disco y SQLite (sin atomicidad distribuida):** no existe transacción atómica compartida entre el sistema de archivos y SQLite. Si falla la escritura física, no se registra `WRITE_APPLIED`. Si la escritura física tiene éxito pero falla la inserción de `WRITE_APPLIED` en SQLite, el servidor intenta restaurar el estado previo en disco (*best-effort*, análogo a `fs_comment_review`) y devuelve error explícito informando si la restauración tuvo éxito o si el disco quedó modificado sin evento registrado; nunca reporta éxito silencioso.
+
+### 6. Garantías técnicas vs. garantías dependientes del cliente o disciplina operativa
+
+| Garantía | Mecanismo responsable | Naturaleza |
+| :--- | :--- | :--- |
+| Frontera `--allowed-root`, bloqueo `.git/`/`.env*` y *symlinks* | `WorkspaceContext` en servidor Rust | **Técnica** (independiente del cliente) |
+| Protección contra sobrescritura de cambios manuales (`expected_sha256`) | Verificación SHA-256 antes de escribir en `fs_write`/`fs_edit` | **Técnica** (en servidor) |
+| Límite de archivos/operaciones por fase (`PHASE_AUTHORIZED` -> `WRITE_APPLIED`) | Proyección SQLite *append-only* | **Técnica** (en servidor) |
+| Evidencia `PASS` vigente para `git_commit` y `workflow_run_checks` | `functional_fingerprint` + `workflow_runs` | **Técnica** (en servidor) |
+| Bloqueo de `write_file`/`edit_file` nativas y `Bash` | `.agents/hooks.json` en Antigravity | **Dependiente de cliente/configuración** |
+| Autenticidad humana de `PHASE_AUTHORIZED` | `"force_ask"` en `PreToolUse` sobre `orchestrator_authorize_phase` | **Dependiente de cliente/configuración** (excluido `--dangerously-skip-permissions`) |
+| Respeto estricto a pausar entre turnos y no encadenar fases sin confirmación | Reglas + `SERVER_INSTRUCTIONS` + `force_ask` | **Mixta** (cliente con `force_ask`; operativa si se omiten hooks) |
 
 ---
 
