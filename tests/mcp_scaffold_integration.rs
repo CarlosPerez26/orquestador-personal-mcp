@@ -78,6 +78,12 @@ fn initialize_and_tools_list_expose_strict_fs_scaffold() {
         "mkdir",
         "npm create",
         "cargo init",
+        "funcional",
+        "no funcional",
+        "TDD",
+        "Rojo",
+        "Verde",
+        "Refactor",
     ] {
         assert!(
             instructions.contains(required),

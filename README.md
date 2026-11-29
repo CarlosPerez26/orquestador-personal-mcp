@@ -45,12 +45,18 @@ Servidor MCP en **Rust** con **SQLite** embebido para orquestar el desarrollo as
 - **Contexto estructural (`git_dep_graph`):** compara dos referencias especificadas (`base_ref` y `target_ref` o `WORKTREE`) combinando el diff de Git con análisis estático heurístico por lenguaje (imports/módulos), listando archivos padre afectados con los modificados que los impactan, archivos modificados independientes y reportando explícitamente qué relaciones no pudo determinar.
 
 ### 5. Guía Pedagógica de Pruebas, Política de Checks y Huellas
-- **Pruebas primero como guía (no obligación universal):** por defecto, el agente recomienda y explica los tests antes de implementar nueva lógica, detallando:
-  1. Qué condición verifica el test.
-  2. Por qué se espera ese resultado.
-  3. Qué caso límite contempla.
-  4. Qué comportamiento queda fuera de esa prueba.
-- **Flexibilidad basada en evidencia pertinente:** cuando un cambio no amerita un test nuevo (configuración, dependencias, documentación o análisis estático), se permite avanzar exigiendo que toda revisión o cierre esté respaldado por evidencia pertinente (`test`, `documentation`, `static_analysis` o `contract`).
+- **Clasificación obligatoria antes de implementar:**
+  - **Cambios funcionales (requieren pruebas):** modificaciones que introducen, alteran o pueden afectar entradas/salidas/transformaciones, reglas de negocio y validaciones, estados y transiciones, persistencia/consultas/migraciones, manejo de errores y límites, seguridad/permisos/restricciones, integraciones entre componentes o comportamientos existentes afectados por refactorizaciones.
+  - **Cambios no funcionales (no requieren necesariamente pruebas nuevas):** formateo, correcciones ortográficas o documentales, comentarios que no alteran instrucciones operativas, renombrados internos sin cambio de interfaz ni comportamiento o cambios sin impacto sobre comportamientos verificables; deben validarse con evidencia pertinente (formato, análisis estático o revisión documental).
+- **Criterio de decisión previo:** antes de implementar, el agente explica qué comportamiento puede verse afectado, qué pruebas existentes lo cubren, si requiere pruebas nuevas o ampliadas y por qué. Ante incertidumbre razonable sobre el impacto funcional, debe tratarse como cambio sujeto a pruebas; nunca se omite un test por considerar el cambio pequeño o sencillo.
+- **TDD obligatorio cuando corresponda:** para todo cambio sujeto a pruebas se sigue estrictamente:
+  1. **Rojo:** escribir primero los tests (detallando condición, resultado esperado, caso límite y alcance fuera del test) y verificar que fallan por la razón esperada, sin implementar aún el comportamiento nuevo.
+  2. **Verde:** implementar únicamente lo necesario para satisfacer los tests.
+  3. **Refactor:** mejorar la implementación sin cambiar el comportamiento.
+  4. **Verificación:** ejecutar las pruebas y comprobaciones pertinentes (`workflow_run_checks`).
+  5. **Commit:** registrar el incremento solo con verificaciones en `PASS` y confirmación explícita del usuario.
+  - No se permite implementar primero y escribir tests después para simular retrospectivamente una fase Rojo. Si las pruebas existentes ya cubren suficientemente el comportamiento, no es obligatorio duplicarlas, pero sí ejecutar las pertinentes y justificar por qué no hacen falta nuevas.
+- **Evidencia en revisiones:** toda revisión o cierre exige respaldo verificable (`test`, `documentation`, `static_analysis` o `contract`).
 - **Política de `workflow_run_checks`:** ejecuta comandos y argumentos exactos autorizados por ecosistema en listas blancas integradas (sin argumentos libres ni archivo `.toml` en v0). Se aclara explícitamente que esta lista blanca restringe lo que el agente puede solicitar, pero no constituye un *sandbox* contra scripts o código malicioso dentro del propio proyecto. Distingue `result_kind` (`PASS`, `TEST_FAILURE`, `BUILD_FAILURE`, `INFRASTRUCTURE_FAILURE`, `TIMEOUT`, `UNKNOWN`).
 - **Separación de huellas (física vs. funcional):**
   - **Huella física por archivo:** hash SHA-256 completo usado por `orchestrator_checkpoint` y `orchestrator_check_changes` para detectar cualquier cambio en disco (incluido el retiro de anotaciones `REVIEW:`).
