@@ -96,6 +96,8 @@ SQLite conserva un **historial completo de eventos *append-only* sin almacenar c
 
 ## Catálogo de Herramientas MCP (16)
 
+> **Nota sobre niveles (`L0`/`L1`/`L2`):** los niveles de esta tabla corresponden a la clasificación de permisos de **v0**. En el **Contrato Objetivo v1**, la política efectiva de autoaprobación y confirmación pasa a regirse por la matriz explícita de `.agents/hooks.json` (sección 2 de v1).
+
 | Categoría | Herramienta | Nivel | Propósito |
 | :--- | :--- | :--- | :--- |
 | Archivos | `fs_scaffold` | L2 | Crea archivos vacíos (0 bytes) en lote (`paths`) dentro del workspace autorizado. |
@@ -145,7 +147,9 @@ Se elimina cualquier regla general tipo wildcard (`.*orq.*`) que autoapruebe tod
 > **Dependencia de `force_ask` y estado de `README-STANDALONE.md`:** en Antigravity CLI, `"force_ask"` en `PreToolUse` ignora la caché *"Always Allow"* y exige confirmación en cada invocación, pero deja de aplicar si `agy` se ejecuta con `--dangerously-skip-permissions` o en clientes que no cargan `.agents/hooks.json` (Cursor IDE, OpenCode). Mientras el binario siga en v0, la plantilla de `README-STANDALONE.md` conserva la configuración v0; su actualización a v1 formará parte de la entrega de implementación (`feat/v1-controlled-writing`).
 
 ### 3. Flujo de trabajo por fases, checkpoints y relación con TDD
-Dado que `orchestrator_check_changes` compara el disco contra el último `CHECKPOINT_CREATED`, cada fase delimita sus bordes mediante un checkpoint explícito:
+Dado que `orchestrator_check_changes` compara el disco contra el último `CHECKPOINT_CREATED`, cada fase delimita sus bordes mediante un checkpoint explícito bajo estas **precondiciones de `orchestrator_checkpoint` en v1** (para evitar que una llamada autoaprobada sustituya prematuramente la referencia de revisión y oculte cambios manuales):
+- No se puede crear un checkpoint de aceptación antes de ejecutar `orchestrator_check_changes` cuando exista una revisión pendiente.
+- Todo checkpoint de cierre debe corresponder a una fase finalizada.
 
 1. **PREPARACIÓN:** inspección obligatoria (`docker_inspect_project`, `git_status`, `orchestrator_status`, `README.md`), clasificación previa (**funcional** vs. **no funcional**; duda razonable = funcional), `fs_scaffold` para archivos nuevos vacíos y **`orchestrator_checkpoint` inicial** antes de iniciar Rojo. Sin escritura de contenido funcional.
 2. **TDD ROJO** *(solo cambios funcionales)*: tras autorización humana (`PHASE_AUTHORIZED`), el agente escribe/edita únicamente tests y stubs mínimos necesarios para compilar y demostrar el fallo. Ejecuta `workflow_run_checks` y confirma `TEST_FAILURE` identificando el test que falló y por qué corresponde al comportamiento esperado (un `BUILD_FAILURE` genérico no basta para demostrar Rojo). Al terminar Rojo, emite un **nuevo `orchestrator_checkpoint`** (cerrando la fase e invalidando la `PHASE_AUTHORIZED` de Rojo) y cede el turno al usuario.
